@@ -163,7 +163,7 @@ class SessionCache:
     def __post_init__(self) -> None:
         self.max_items = max(1, min(MAX_ITEMS, int(self.max_items)))
         self.max_total_items = max(1, min(MAX_TOTAL_ITEMS, int(self.max_total_items)))
-        self.max_total_bytes = max(1, min(MAX_TOTAL_BYTES, int(self.max_total_bytes)))
+        self.max_total_bytes = max(0, min(MAX_TOTAL_BYTES, int(self.max_total_bytes)))
         self._tracked_categories = {
             category for category in self._tracked_categories if category in CACHE_CATEGORIES
         }
@@ -175,17 +175,20 @@ class SessionCache:
 
     @property
     def byte_limit(self) -> int:
-        """The effective tab allowance, including current hosted headroom."""
+        """The effective tab allowance, including process and system headroom."""
         status = _resources.memory_status()
         if status is None:
             return self.max_total_bytes
-        return min(self.max_total_bytes, HOSTED_CACHE_BYTES, status.limit // 128,
-                   status.available // 4)
+        if hosted():
+            return min(self.max_total_bytes, HOSTED_CACHE_BYTES, status.limit // 128,
+                       status.available // 4)
+        return min(self.max_total_bytes, status.limit // 4, status.available // 2)
 
     def set_byte_limit(self, value: int) -> None:
         maximum = HOSTED_CACHE_BYTES if hosted() else MAX_TOTAL_BYTES
         self.max_total_bytes = max(0, min(maximum, int(value)))
         self._trim_global()
+        self._trim_shared_memory()
 
     def is_tracking(self, category: CacheCategory) -> bool:
         """Return whether future items in ``category`` should be retained automatically."""
@@ -232,10 +235,9 @@ class SessionCache:
         if kind == "workflow":
             raise ValueError("Workflow references must be added with add_reference().")
         retained_size = estimate_retained_bytes((artifact, payload))
-        if hosted():
-            self._enforce_limits(category)
-            if self.byte_limit == 0 or retained_size > self.byte_limit:
-                return None
+        self._enforce_limits(category)
+        if self.byte_limit == 0 or retained_size > self.byte_limit:
+            return None
         normalized = ExportArtifact(
             data=artifact.data,
             filename=_safe_filename(artifact.filename),
@@ -313,10 +315,9 @@ class SessionCache:
         """Retain a completed workflow result for reopening in its source page."""
 
         retained_size = max(0, int(size_bytes)) if size_bytes is not None else estimate_retained_bytes(payload)
-        if hosted():
-            self._enforce_limits("workflows")
-            if self.byte_limit == 0 or retained_size > self.byte_limit:
-                return None
+        self._enforce_limits("workflows")
+        if self.byte_limit == 0 or retained_size > self.byte_limit:
+            return None
         entry = CacheEntry(
             id=uuid.uuid4().hex,
             category="workflows",
@@ -527,13 +528,17 @@ class SessionCache:
     def _enforce_limits(self, category: CacheCategory) -> None:
         self._trim(category)
         self._trim_global()
+        self._trim_shared_memory()
+
+    def _trim_shared_memory(self) -> None:
         status = _resources.memory_status()
         if status is not None:
-            # One small shared allowance across visitors, reduced under pressure.
+            # Cache allowances share one process and cannot each use its RAM budget.
             caches = list(_SESSION_CACHES.values())
             if all(cache is not self for cache in caches):
                 caches.append(self)
-            limit = min(HOSTED_SHARED_CACHE_BYTES, status.limit // 64, status.available // 2)
+            limit = (min(HOSTED_SHARED_CACHE_BYTES, status.limit // 64, status.available // 2)
+                     if hosted() else min(status.limit // 4, status.available // 2))
             while sum(cache.size() for cache in caches) > limit:
                 candidates = [(entry.created_at, cache, entry.id)
                               for cache in caches for entry in cache._entries.values()]
@@ -573,11 +578,12 @@ def current_session_cache() -> SessionCache:
     session_id = str(client.id)
     cache = client.storage.get("dnascape.session_cache")
     if cache is None:
-        cache = SessionCache()
+        from app.export_settings import get_export_settings
+        cache = SessionCache(max_total_bytes=get_export_settings().cache_memory_limit_mb * MIB)
         client.storage["dnascape.session_cache"] = cache
     if session_id not in _SESSION_CACHES:
         _SESSION_CACHES[session_id] = cache
-    if hosted() and client.id not in cache._client_ids:
+    if client.id not in cache._client_ids:
         cache._client_ids.add(client.id)
 
         def release_client() -> None:

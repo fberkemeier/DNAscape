@@ -515,8 +515,26 @@ body.body--dark .dn-app-menu {
 
 .dn-settings-dialog:not(.dn-about-dialog):not(.dn-reset-dialog) {
   max-height: calc(100dvh - 2rem);
-  max-width: min(46rem, calc(100vw - 2rem));
+  max-width: min(42rem, calc(100vw - 2rem));
   overflow-y: auto;
+}
+
+.dn-settings-interface-grid {
+  display: grid;
+  gap: 0.2rem 1.25rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+
+.dn-settings-interface-grid > :first-child {
+  grid-column: 1 / -1;
+}
+
+.dn-settings-note {
+  color: var(--dn-muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+  width: 100%;
 }
 
 .dn-settings-navigation-help {
@@ -548,6 +566,7 @@ body.body--dark .dn-app-menu {
 }
 
 @media (max-width: 460px) {
+  .dn-settings-interface-grid,
   .dn-settings-dialog .dn-settings-grid {
     grid-template-columns: 1fr;
   }

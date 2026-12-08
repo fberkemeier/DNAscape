@@ -1,4 +1,4 @@
-"""Render-only resource policy; local workflows retain their existing limits.
+"""Memory safety budgets for the app and stricter hosted resource limits.
 
 Estimates are checked before allocation and cooperative checkpoints protect
 growing jobs. This is a safety margin, not a replacement for OS isolation.
@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -20,10 +21,80 @@ MIB = 1024**2
 LOCAL_SETUP_URL = "https://github.com/fberkemeier/DNAscape#run-the-dnascape-app"
 _LOCK = RLock()
 _STATE = local()
+_LOCAL_SCOPE = ContextVar("dnascape_local_memory", default=None)
+_local_memory_provider = None
+_MEMORY_LOCK = RLock()
+_local_sample = None
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    automatic: bool = True
+    limit_gib: float = 4.0
+    root_pid: int | None = None
+
+
+def set_local_memory_provider(provider):
+    """Let the app resolve its client without importing NiceGUI here."""
+    global _local_memory_provider
+    _local_memory_provider = provider
+
+
+@contextmanager
+def local_memory_scope(policy):
+    """Carry a detached memory preference into a worker thread or process."""
+    previous = _LOCAL_SCOPE.get()
+    if policy is not None and policy.root_pid is None and previous is not None:
+        policy = MemoryPolicy(policy.automatic, policy.limit_gib, previous.root_pid)
+    token = _LOCAL_SCOPE.set(policy)
+    try:
+        yield
+    finally:
+        _LOCAL_SCOPE.reset(token)
+
+
+def _local_policy():
+    policy = _LOCAL_SCOPE.get()
+    if policy is None and _local_memory_provider is not None:
+        policy = _local_memory_provider()
+    return policy
+
+
+def _read_local_memory(root_pid=None, *, fresh=False):
+    """Sample RAM and process RSS without adding overhead to every exported row."""
+    global _local_sample
+    now, pid = time.monotonic(), int(root_pid or os.getpid())
+    with _MEMORY_LOCK:
+        if not fresh and _local_sample is not None:
+            sample_pid, stamp, reading = _local_sample
+            if sample_pid == pid and now - stamp < .1:
+                return reading
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            ram = psutil.virtual_memory()
+            process = psutil.Process(pid)
+            used = process.memory_info().rss
+            for child in process.children(recursive=True):
+                try:
+                    used += child.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            reading = (int(ram.total), int(ram.available), int(used))
+        except (psutil.Error, OSError):
+            return None
+        _local_sample = (pid, now, reading)
+        return reading
 
 
 class HostedResourceError(ValueError):
     """A hosted job was declined or stopped before exhausting its budget."""
+
+
+class LocalResourceError(ValueError):
+    """An app job would exceed its memory budget or safe system headroom."""
 
 
 def hosted() -> bool:
@@ -78,15 +149,38 @@ class MemoryStatus:
     limit: int
     used: int
     reserve: int
+    system_available: int | None = None
+    system_free: int | None = None
+    system_reserve: int = 0
+
+    @property
+    def budget_available(self):
+        return max(0, self.limit - self.used - self.reserve)
 
     @property
     def available(self):
-        return max(0, self.limit - self.used - self.reserve)
+        remaining = self.budget_available
+        if self.system_available is not None:
+            remaining = min(remaining, self.system_available)
+        return max(0, remaining)
+
+
+def local_memory_status(policy: MemoryPolicy) -> MemoryStatus | None:
+    reading = _read_local_memory(policy.root_pid)
+    if reading is None:
+        return None
+    total, free, used = reading
+    requested = total // 2 if policy.automatic else int(policy.limit_gib * 1024**3)
+    limit = max(1, min(total, requested))
+    reserve = min(256 * MIB, limit // 16)
+    system_reserve = min(512 * MIB, max(64 * MIB, total // 32))
+    return MemoryStatus(limit, used, reserve, max(0, free - system_reserve), free, system_reserve)
 
 
 def memory_status() -> MemoryStatus | None:
     if not hosted():
-        return None
+        policy = _local_policy()
+        return None if policy is None else local_memory_status(policy)
     measurements = []
     for limit_path, usage_path in _cgroup_pairs():
         limit, used = _read_number(limit_path), _read_number(usage_path)
@@ -111,6 +205,9 @@ def memory_status() -> MemoryStatus | None:
 
 
 def resource_message(label="This job"):
+    if not hosted():
+        return (f"Memory budget: {label} needs more RAM than is safely available. "
+                "Reduce the job size, close other applications, or adjust Memory in Settings.")
     return (f"Online memory limit: {label} needs more memory than is safely available. "
             "Use a smaller region, larger bin size or fewer outputs, or run DNAscape "
             "locally for larger jobs. Your inputs and settings are unchanged.")
@@ -122,11 +219,17 @@ def ensure_capacity(additional_bytes=0, label="This job"):
         details = (f" The next step needs about {additional_bytes / MIB:.0f} MiB; "
                    f"{status.available / MIB:.0f} MiB is safely available."
                    if additional_bytes else "")
-        raise HostedResourceError(resource_message(label) + details)
+        if not hosted():
+            details += f" App budget remaining: {status.budget_available / MIB:.0f} MiB after headroom."
+            if status.system_free is not None:
+                details += (f" System available: {status.system_free / MIB:.0f} MiB"
+                            f" minus {status.system_reserve / MIB:.0f} MiB headroom.")
+        error = HostedResourceError if hosted() else LocalResourceError
+        raise error(resource_message(label) + details)
 
 
 def checkpoint():
-    if not hosted():
+    if not hosted() and _local_policy() is None:
         return
     now = time.monotonic()
     if now - getattr(_STATE, "checked", 0.0) >= .1:
@@ -140,6 +243,9 @@ def working_bytes(maximum=32 * MIB):
 
 
 def upload_limit():
+    # Keep the hosted 16 MiB upload restriction out of local workflows.
+    if not hosted():
+        return None
     status = memory_status()
     return None if status is None else max(1, min(16 * MIB, status.available // 8))
 
@@ -147,7 +253,15 @@ def upload_limit():
 @contextmanager
 def operation(label):
     if not hosted():
-        yield
+        if _local_policy() is None:
+            yield
+            return
+        _read_local_memory(_local_policy().root_pid, fresh=True)
+        ensure_capacity(label=label)
+        try:
+            yield
+        except MemoryError as exc:
+            raise LocalResourceError(resource_message(label)) from exc
         return
     if not _LOCK.acquire(blocking=False):
         raise HostedResourceError("Online app busy: another data or calculation job is running. "

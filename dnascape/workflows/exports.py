@@ -298,9 +298,9 @@ def compressed_export_artifact(
     """Wrap one raw-data file, with an optional gzip/ZIP compression level."""
 
     normalized = normalize_compression(compression)
-    ensure_capacity(len(data) * 3, "Compressing the download")
     if normalized == "none":
         return ExportArtifact(data=data, filename=filename, media_type=media_type)
+    ensure_capacity(len(data) * 3, "Compressing the download")
     if normalized == "gzip":
         return ExportArtifact(
             data=gzip.compress(data, compresslevel=compression_level, mtime=0),

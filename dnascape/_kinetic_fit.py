@@ -826,7 +826,7 @@ def fit_kinetic(
     )
 
     from ._kinetic_tiled import DENSE_FIT_VALUES, TiledKineticFit
-    from ._resources import ensure_capacity, hosted, working_bytes
+    from ._resources import ensure_capacity, hosted, memory_status, working_bytes
 
     tiled = None
     bounded = None
@@ -836,7 +836,7 @@ def fit_kinetic(
                 and observation == "timing")
 
     def configure_grid():
-        nonlocal tiled, fixed, bounded
+        nonlocal tiled, fixed, bounded, streamed
         from ._kinetic_bounded import (
             ConeConvolutionTiming,
             SpatialConeTiming,
@@ -845,9 +845,26 @@ def fit_kinetic(
         )
 
         bounded = None
-        if hosted() and observation == "timing" and backend == "auto" and not compact:
+        status = memory_status()
+        dense_bytes = (1 if compact else n) * len(clock) * 192
+        constant_supplied = bool(np.all(supplied_array == supplied_array.reshape(-1)[0]))
+        if target == "initiation_rate" and form == "xt" and constant_supplied and len(clock) > 1:
+            from scipy.fft import next_fast_len
+            # FFT padding can be larger than the ordinary XT work arrays.
+            # Account for it before choosing a dense cone convolution.
+            cap = min(radius, n * dx / 2) if perQ else radius
+            reach = min(cap, float(supplied_array.reshape(-1)[0]) * (clock[-1] + dt))
+            width = min(n // 2 if perQ else n - 1, int(np.ceil(reach / dx + .5)))
+            fft_cells = next_fast_len(2 * len(clock) - 1) * (n if perQ else next_fast_len(n + width))
+            dense_bytes = max(dense_bytes, fft_cells * 128)
+        # The local RAM preference must select the same exact blocked kernels
+        # as the hosted budget, before the dense allocation check rejects it.
+        # Preserve the fast dense route when there is ample local headroom.
+        memory_bounded = hosted() or status is not None and dense_bytes >= status.available * .8
+        streamed = (memory_bounded and static_primitive and not stationary_source
+                    and observation == "timing")
+        if memory_bounded and observation == "timing" and backend == "auto" and not compact:
             args = (model, raw_observed, valid_observed, offset, scale_loss, dx, perQ, radius)
-            constant_supplied = bool(np.all(supplied_array == supplied_array.reshape(-1)[0]))
             uniform = (form in {"scalar", "t"} and constant_supplied and delay.size == 1
                        and fit_projection is None and not has_fit_constraint(target))
             if uniform_kinetics or uniform:
@@ -866,10 +883,10 @@ def fit_kinetic(
                   and constant_supplied and fit_projection is None
                   and not has_fit_constraint(target)
                   and np.allclose(np.diff(clock), clock[1], rtol=1e-11, atol=1e-12)):
-                from ._resources import HostedResourceError
+                from ._resources import HostedResourceError, LocalResourceError
                 try:
                     bounded = ConeConvolutionTiming(*args, speed=float(supplied_array.reshape(-1)[0]), dt=clock[1])
-                except HostedResourceError:
+                except (HostedResourceError, LocalResourceError):
                     bounded = SpatialConeTiming(*args, speed=float(supplied_array.reshape(-1)[0]), dt=clock[1])
         if bounded is not None:
             tiled, fixed = None, None
@@ -877,6 +894,8 @@ def fit_kinetic(
         dense_limit = DENSE_FIT_VALUES
         if hosted():
             dense_limit = min(dense_limit, working_bytes(128 * 1024**2) // 192)
+        elif status is not None:
+            dense_limit = min(dense_limit, int(status.available * .8) // 192)
         if not streamed and not compact and not uniform_kinetics and n * len(clock) > dense_limit:
             tiled = TiledKineticFit(
                 model, supplied, native_clock, dt, dx, perQ, radius,

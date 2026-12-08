@@ -104,6 +104,8 @@ from app.simulation_service import (
     ConstantSimulationRequest,
     ConstantSimulationResult,
     run_constant_simulation,
+    simulation_generation,
+    simulation_was_reset,
     validate_constant_simulation,
 )
 from app.simulation_profile_exports import (
@@ -3030,9 +3032,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                     selected_filter_exports = frozenset(key for key in selected_filters if filter_controls[key].controls['export'].value)
 
                     cancel_event = Event()
+                    generation = simulation_generation()
 
                     def check_cancelled() -> None:
-                        if cancel_event.is_set():
+                        if cancel_event.is_set() or simulation_was_reset(generation):
                             raise CancelledError("Simulation stopped.")
 
                     frozen_controls = [
@@ -3083,10 +3086,21 @@ def render(_navigate: Callable[[str], None]) -> None:
                         if bool(getattr(control, "enabled", False))
                     ]
 
+                    def simulation_view_current() -> bool:
+                        return (page_activity.is_current("simulation", page_run)
+                                and not simulate_button.is_deleted)
+
                     def cleanup_simulation() -> None:
                         nonlocal active_cancel, running
+                        # Cancelling the UI coroutine does not stop an executor
+                        # thread. Its cancellation flag must remain signalled.
+                        cancel_event.set()
                         running = False
                         active_cancel = None
+                        if not simulation_view_current():
+                            page_run.running = False
+                            page_run.indicator = None
+                            return
                         set_data_upload_locked(firing_source.uploader, False)
                         set_data_upload_locked(speed_source.uploader, False)
                         for source in (stall_source, recovery_source):
@@ -3275,7 +3289,13 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 ) from exc
                         requests = tuple(prepared_requests)
                         check_cancelled()
+                    except asyncio.CancelledError:
+                        cleanup_simulation()
+                        raise
                     except CancelledError:
+                        if not simulation_view_current():
+                            cleanup_simulation()
+                            return
                         progress.visible = False
                         status.text = "Simulation stopped"
                         stats_container.visible = bool(latest_items)
@@ -3286,6 +3306,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                         cleanup_simulation()
                         return
                     except Exception as exc:
+                        if not simulation_view_current():
+                            cleanup_simulation()
+                            return
                         notify(str(exc), type="negative")
                         status.text = "Check the settings"
                         progress.visible = False
@@ -3332,7 +3355,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 )
                             )
                             while not worker.done():
-                                if cancel_event.is_set():
+                                if not simulation_view_current():
+                                    cancel_event.set()
+                                elif cancel_event.is_set():
                                     status.text = "Stopping simulation..."
                                 else:
                                     value, message = progress_state.snapshot()
@@ -3340,6 +3365,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     status.text = message
                                 await asyncio.sleep(0.08)
                             result = await worker
+                            check_cancelled()
                             if result is None:
                                 check_cancelled()
                                 raise RuntimeError(
@@ -3477,6 +3503,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                         status.text = completion_status
                         completed_successfully = True
                     except CancelledError:
+                        if not simulation_view_current():
+                            return
                         progress.visible = False
                         status.text = "Simulation stopped"
                         stats_container.visible = bool(latest_items)
@@ -3488,6 +3516,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     kind="simulation",
                                 )
                     except Exception as exc:  # keep malformed local jobs inside the preview
+                        if not simulation_view_current():
+                            return
                         progress.visible = False
                         status.text = "Simulation could not be completed"
                         stats_container.visible = bool(latest_items)

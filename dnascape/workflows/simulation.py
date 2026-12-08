@@ -10,8 +10,10 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from threading import Lock
+from threading import Event, Lock, RLock
 from typing import Any, cast
 
 import numpy as np
@@ -75,6 +77,42 @@ XT_OUTPUT_KEYS = (
     "fork_density_xt",
 )
 _RUN_LOCK = Lock()
+_RUN_STATE_LOCK = RLock()
+_ACTIVE_RUN: tuple[Event, Event] | None = None
+_RUN_GENERATION = 0
+_RESET_DEPTH = 0
+
+
+def simulation_generation() -> int:
+    """Identify pending UI submissions, including those owned by an old page."""
+    with _RUN_STATE_LOCK:
+        return _RUN_GENERATION
+
+
+def simulation_was_reset(generation: int) -> bool:
+    with _RUN_STATE_LOCK:
+        return _RESET_DEPTH > 0 or generation != _RUN_GENERATION
+
+
+@contextmanager
+def reset_simulations():
+    """Cancel local simulations and pause admission until reset has finished.
+
+    The completion event is set only after the real worker releases its lock.
+    Never unlock a still-running worker just to clear its busy indicator.
+    """
+    global _RUN_GENERATION, _RESET_DEPTH
+    with _RUN_STATE_LOCK:
+        _RUN_GENERATION += 1
+        _RESET_DEPTH += 1
+        active = _ACTIVE_RUN
+        if active is not None:
+            active[0].set()
+    try:
+        yield active[1] if active is not None else None
+    finally:
+        with _RUN_STATE_LOCK:
+            _RESET_DEPTH -= 1
 
 
 @dataclass(frozen=True)
@@ -634,11 +672,26 @@ def run_constant_simulation(
     from dnascape import rsim
     from dnascape.utils import progress_context
 
+    global _ACTIVE_RUN
     simulate = cast(Callable[..., dict[str, Any]], rsim)
     report = report or (lambda _value, _message: None)
-    cancel = cancel or (lambda: None)
-    if not _RUN_LOCK.acquire(blocking=False):
-        raise RuntimeError("Another simulation is already running in this local app.")
+    caller_cancel = cancel or (lambda: None)
+    cancelled, finished = Event(), Event()
+    with _RUN_STATE_LOCK:
+        if _RESET_DEPTH:
+            raise CancelledError("Simulation stopped by reset.")
+        # Recheck queued/cancelled UI submissions before they can take the lock.
+        # RLock lets a cancellation callback inspect this reset generation.
+        caller_cancel()
+        if not _RUN_LOCK.acquire(blocking=False):
+            raise RuntimeError("Another simulation is already running in this local app.")
+        _ACTIVE_RUN = (cancelled, finished)
+
+    def cancel() -> None:
+        if cancelled.is_set():
+            raise CancelledError("Simulation stopped by reset.")
+        caller_cancel()
+
     try:
         started = time.perf_counter()
         cancel()
@@ -774,4 +827,7 @@ def run_constant_simulation(
 
         return add_simulation_input_previews(result, request)
     finally:
-        _RUN_LOCK.release()
+        with _RUN_STATE_LOCK:
+            _ACTIVE_RUN = None
+            _RUN_LOCK.release()
+            finished.set()

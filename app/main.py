@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from nicegui import app as nicegui_app
-from nicegui import binding, ui
+from nicegui import background_tasks, binding, ui
 from nicegui.elements.button import Button
 from nicegui.elements.footer import Footer
 from nicegui.elements.tooltip import Tooltip
@@ -478,6 +479,7 @@ def index() -> None:
 
     def apply_application_settings(*, persist=True) -> None:
         nonlocal applied_preview_points
+        current_session_cache().set_byte_limit(export_settings.cache_memory_limit_mb * 1024**2)
         sync_control_font_size()
         sync_theme()
         body.classes(
@@ -565,11 +567,9 @@ def index() -> None:
                     .mark("about-licence")
                 )
 
-    def reset_everything() -> None:
-        """Reset this tab's workspace and this browser's personal preferences."""
-
+    def restore_workspace_defaults() -> None:
+        """Discard controls only after the simulation worker has stopped."""
         cache = current_session_cache()
-        page_activity.reset()
         removed = cache.reset()
         for slug in tuple(built_pages):
             discard_page(slug)
@@ -601,6 +601,57 @@ def index() -> None:
             type="positive",
         )
 
+    resetting = False
+
+    def reset_everything() -> None:
+        """Stop simulations, then restore this tab's controls and preferences."""
+        nonlocal resetting
+        if resetting:
+            return
+        from app.simulation_service import reset_simulations
+
+        resetting = True
+        scope = reset_simulations() if not hosted_app else nullcontext(None)
+        stopped = scope.__enter__()
+
+        def release_reset() -> None:
+            nonlocal resetting
+            scope.__exit__(None, None, None)
+            resetting = False
+            if not reset_confirm_button.is_deleted:
+                reset_confirm_button.props(remove="loading")
+                reset_confirm_button.set_text("Reset everything")
+                reset_confirm_button.enable()
+
+        try:
+            page_activity.reset()
+        except BaseException:
+            release_reset()
+            raise
+
+        if stopped is None or stopped.is_set():
+            try:
+                restore_workspace_defaults()
+            finally:
+                release_reset()
+            return
+
+        reset_confirm_button.set_text("Stopping simulations...")
+        reset_confirm_button.props("loading")
+        reset_confirm_button.disable()
+
+        async def wait_for_simulations() -> None:
+            try:
+                while not stopped.is_set():
+                    await asyncio.sleep(.02)
+                if not reset_dialog.is_deleted:
+                    with reset_dialog:
+                        restore_workspace_defaults()
+            finally:
+                release_reset()
+
+        background_tasks.create(wait_for_simulations(), name="reset-simulations")
+
     with (
         ui.dialog().mark("reset-confirmation-dialog") as reset_dialog,
         ui.card().classes("dn-settings-dialog dn-reset-dialog").mark("reset-dialog"),
@@ -608,14 +659,14 @@ def index() -> None:
         with ui.row().classes("dn-settings-dialog-head"):
             ui.label("Reset DNAscape?").classes("dn-panel-title")
         ui.label(
-            "This clears uploaded data, generated results, cached files, and page controls, "
+            "This stops simulations, clears uploaded data, generated results, cached files and page controls, "
             "then restores application and theme settings."
         ).classes("dn-about-copy")
         with ui.row().classes("dn-dialog-actions"):
             ui.button("Cancel", on_click=reset_dialog.close).props("flat no-caps").mark(
                 "cancel-reset-everything"
             )
-            ui.button("Reset everything", icon=RESET_ICON, on_click=reset_everything).props(
+            reset_confirm_button = ui.button("Reset everything", icon=RESET_ICON, on_click=reset_everything).props(
                 "no-caps"
             ).classes("dn-action-primary").mark("confirm-reset-everything")
 

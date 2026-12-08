@@ -5,12 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import re
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
 
-from dnascape._resources import ensure_capacity, hosted_operation
+from dnascape._resources import ensure_capacity, hosted_operation, working_bytes
 from dnascape.workflows.export_settings import normalize_compression
 from dnascape.workflows.exports import (
     RAW_FORMATS,
@@ -181,6 +183,15 @@ def build_mapping_raw_export(
             )
         data = _binary_bytes(selected)
 
+    inner_filename, media_type, selected_compression, level = _raw_metadata(
+        selected, normalized_format, filename, compression, gzip_output)
+    return compressed_export_artifact(
+        data=data, filename=inner_filename, media_type=media_type,
+        compression=selected_compression, compression_level=level,
+    )
+
+
+def _raw_metadata(selected, normalized_format, filename, compression, gzip_output):
     suffix = dependence_file_suffix(selected.semantic_form)
     token = output_file_token(selected.key)
     if suffix:
@@ -201,22 +212,83 @@ def build_mapping_raw_export(
         if gzip_output is not None
         else normalize_compression(compression)
     )
-    return compressed_export_artifact(
-        data=data,
-        filename=inner_filename,
-        media_type={
-            "csv": "text/csv; charset=utf-8",
-            "tsv": "text/tab-separated-values; charset=utf-8",
-            "txt": "text/plain; charset=utf-8",
-            "npz": "application/octet-stream",
-        }[normalized_format],
-        compression=selected_compression,
-        # Prefer download latency over maximum compression for
-        # large fraction fields. All values and the inner file remain identical.
-        compression_level=(
-            1 if selected.key == "replicated_fraction_xt" and selected.values.size >= 1_000_000 else 6
-        ),
-    )
+    media_type = {
+        "csv": "text/csv; charset=utf-8",
+        "tsv": "text/tab-separated-values; charset=utf-8",
+        "txt": "text/plain; charset=utf-8",
+        "npz": "application/octet-stream",
+    }[normalized_format]
+    level = 1 if selected.key == "replicated_fraction_xt" and selected.values.size >= 1_000_000 else 6
+    return inner_filename, media_type, selected_compression, level
+
+
+@hosted_operation("Exporting Mapping results")
+def build_mapping_raw_file_export(
+    result: MappingResult, output_key: str, file_format: str, *,
+    filename: str | None = None, compression: str = "none",
+    gzip_output: bool | None = None, filter_layout: str = "positions",
+):
+    """Write a native-resolution download with bounded RAM and owned temp files.
+
+    The caller must call ``cleanup()`` after transfer, or use the artifact as
+    a context manager. Neither the raw file nor its compressed copy enters RAM.
+    """
+    from .file_exports import FileExportArtifact, compress_export_file
+
+    normalized = normalize_export_format(file_format, allowed=RAW_FORMATS)
+    selected = select_mapping_output(result, output_key)
+    inner_name, media_type, codec, level = _raw_metadata(
+        selected, normalized, filename, compression, gzip_output)
+    if normalized != "npz" and selected.values.size > MAX_TEXT_EXPORT_VALUES:
+        raise ValueError(f"Text export contains {selected.values.size:,} values; the interactive "
+                         f"limit is {MAX_TEXT_EXPORT_VALUES:,}. Use NPZ instead.")
+    estimated = selected.values.nbytes + selected.position_kb.nbytes + selected.time_min.nbytes
+    if normalized == "npz" and estimated > MAX_BINARY_EXPORT_BYTES:
+        raise ValueError(f"Binary export would contain at least {estimated / 1024**2:.1f} MiB; "
+                         f"the local limit is {MAX_BINARY_EXPORT_BYTES / 1024**2:.0f} MiB.")
+    ensure_capacity(16 * 1024**2, "Preparing a Mapping download block")
+    temporary = tempfile.TemporaryDirectory(prefix="dnascape-download-")
+    try:
+        path = Path(temporary.name) / inner_name
+        if output_key == "filter_positions":
+            # Masks are one-dimensional position lists or two-column intervals.
+            # Keep their integer-only storage and metadata identical.
+            if filter_layout not in {"positions", "intervals"}:
+                raise ValueError("Choose a position list or genomic intervals for the mask.")
+            values = (np.asarray(result.diagnostics.get("filter_intervals"))
+                      if filter_layout == "intervals" else selected.values)
+            integers = np.rint(values).astype(np.int64)
+            if normalized == "npz":
+                np.savez_compressed(path, **{filter_layout: integers})
+            else:
+                np.savetxt(path, integers, fmt="%d", delimiter="," if normalized == "csv" else "\t")
+        elif normalized == "npz":
+            np.savez(path, **cast(Any, _binary_payload(selected)))
+        else:
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                _write_text(selected, normalized, _LimitedTextFile(stream))
+        path, download_name, media_type = compress_export_file(path, media_type, codec, level)
+        return FileExportArtifact(path, download_name, media_type, temporary)
+    except BaseException:
+        temporary.cleanup()
+        raise
+
+
+class _LimitedTextFile:
+    """Enforce the existing on-disk text size limit while writing blocks."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.written = 0
+
+    def write(self, text):
+        self.written += len(text.encode("utf-8"))
+        if self.written > MAX_TEXT_EXPORT_BYTES:
+            raise ValueError("Text export exceeds 1 GiB. Use NPZ for this dataset.")
+        return self.stream.write(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
 
 
 @hosted_operation("Exporting Mapping comparisons")
@@ -334,7 +406,6 @@ def _rdata_values(selected: SelectedMappingOutput) -> np.ndarray:
 
 
 def _text_bytes(selected: SelectedMappingOutput, file_format: str) -> bytes:
-    values = _rdata_values(selected)
     class BoundedBuffer(io.BytesIO):
         def write(self, data):
             ensure_capacity(len(data) + self.tell(), "Formatting this Mapping download")
@@ -343,12 +414,18 @@ def _text_bytes(selected: SelectedMappingOutput, file_format: str) -> bytes:
             return super().write(data)
     binary = BoundedBuffer()
     stream = io.TextIOWrapper(binary, encoding="utf-8", newline="")
+    _write_text(selected, file_format, stream)
+    stream.flush()
+    data = binary.getvalue()
+    stream.detach()
+    return data
+
+
+def _write_text(selected: SelectedMappingOutput, file_format: str, stream) -> None:
+    values = _rdata_values(selected)
     if file_format == "txt":
         np.savetxt(stream, np.atleast_1d(values), fmt="%.18e")
-        stream.flush()
-        data = binary.getvalue()
-        stream.detach()
-        return data
+        return
 
     delimiter = "," if file_format == "csv" else "\t"
     writer = csv.writer(stream, delimiter=delimiter, lineterminator="\n")
@@ -367,10 +444,6 @@ def _text_bytes(selected: SelectedMappingOutput, file_format: str) -> bytes:
     else:
         writer.writerow(tuple(f"t{index}" for index in range(values.shape[1])))
         _write_numeric_rows(stream, values, delimiter)
-    stream.flush()
-    data = binary.getvalue()
-    stream.detach()
-    return data
 
 
 def _write_numeric_rows(stream: io.TextIOWrapper, values: np.ndarray, delimiter: str) -> None:
@@ -381,7 +454,9 @@ def _write_numeric_rows(stream: io.TextIOWrapper, values: np.ndarray, delimiter:
     spelling of integral values (including negative zero) and scientific notation.
     """
     row_format = delimiter.join(["%s"] * values.shape[1]) + "\n"
-    rows_per_block = max(1, _TEXT_BLOCK_VALUES // values.shape[1])
+    block_values = min(_TEXT_BLOCK_VALUES, max(values.shape[1], working_bytes(24 * 1024**2) // 96))
+    ensure_capacity(min(values.size, block_values) * 96, "Formatting a Mapping download block")
+    rows_per_block = max(1, block_values // values.shape[1])
     for start in range(0, len(values), rows_per_block):
         block = values[start:start + rows_per_block]
         objects = block.astype(object)
@@ -394,8 +469,13 @@ def _write_numeric_rows(stream: io.TextIOWrapper, values: np.ndarray, delimiter:
 
 
 def _binary_bytes(selected: SelectedMappingOutput) -> bytes:
-    values = _rdata_values(selected)
     stream = io.BytesIO()
+    np.savez(stream, **cast(Any, _binary_payload(selected)))
+    return stream.getvalue()
+
+
+def _binary_payload(selected: SelectedMappingOutput) -> dict[str, np.ndarray]:
+    values = _rdata_values(selected)
     payload: dict[str, np.ndarray] = {
         "values": values,
         "data_form": np.asarray(selected.data_form),
@@ -414,8 +494,7 @@ def _binary_bytes(selected: SelectedMappingOutput) -> bytes:
         payload["region_names"] = np.asarray(selected.region_labels)
     if selected.semantic_form == "ensemble":
         payload["replicate"] = np.arange(1, values.size + 1, dtype=int)
-    np.savez(stream, **cast(Any, payload))
-    return stream.getvalue()
+    return payload
 
 
 def _number_text(value: float) -> str:
@@ -433,6 +512,7 @@ __all__ = [
     "MAX_TEXT_EXPORT_VALUES",
     "SelectedMappingOutput",
     "build_mapping_raw_export",
+    "build_mapping_raw_file_export",
     "mapping_output_dependence_suffix",
     "select_mapping_output",
 ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 
 from app.preferences import client_settings
+from dnascape._resources import MemoryPolicy, set_local_memory_provider
 from dnascape.workflows import export_settings as _workflow
 from dnascape.workflows.export_settings import (
     CACHE_FILE_FORMAT_OPTIONS as CACHE_FILE_FORMAT_OPTIONS,
@@ -44,4 +45,14 @@ from dnascape.workflows.export_settings import (
 )
 
 _workflow.set_settings_provider(client_settings)
+
+
+def _client_memory_policy():
+    settings = client_settings()
+    if settings is None:
+        return None
+    return MemoryPolicy(settings.automatic_memory_budget, settings.memory_limit_gib)
+
+
+set_local_memory_provider(_client_memory_policy)
 sys.modules[__name__] = _workflow

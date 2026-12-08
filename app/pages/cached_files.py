@@ -8,11 +8,17 @@ from datetime import datetime
 from typing import Any, Literal, cast
 
 from nicegui import ui
-from app import background as run
 
+from app import background as run
 from app.export_settings import get_export_settings
 from app.field_hints import field_hint
-from app.mapping_exports import build_mapping_raw_export, mapping_output_dependence_suffix
+from app.file_downloads import download_file
+from app.mapping_exports import (
+    build_mapping_raw_export,
+    build_mapping_raw_file_export,
+    mapping_output_dependence_suffix,
+    select_mapping_output,
+)
 from app.mapping_service import MappingResult
 from app.notifications import notify
 from app.pages.common import page_intro, panel, panel_title, raw_data_open_menu, stat_strip
@@ -34,6 +40,7 @@ from app.session_cache import (
 from app.simulation_exports import ExportArtifact, build_raw_export
 from app.simulation_service import ConstantSimulationResult
 from dnascape._resources import LOCAL_SETUP_URL, MIB, hosted
+from dnascape.workflows.file_exports import FileExportArtifact
 
 CacheView = Literal["all", "generated", "uploads", "datasets", "workflows"]
 
@@ -92,7 +99,7 @@ def _created_text(timestamp: float) -> str:
     return created.strftime("%d %b %Y")
 
 
-def _download_artifact(entry: CacheEntry) -> ExportArtifact:
+def _download_artifact(entry: CacheEntry, *, file_backed: bool = False) -> ExportArtifact | FileExportArtifact:
     """Build a cached workflow download using the current application preferences."""
 
     if entry.artifact is not None:
@@ -105,7 +112,10 @@ def _download_artifact(entry: CacheEntry) -> ExportArtifact:
         suffix = mapping_output_dependence_suffix(entry.payload, entry.payload.primary_output)
         if suffix:
             identity += f"_{suffix}"
-        return build_mapping_raw_export(
+        builder = build_mapping_raw_export
+        if file_backed and select_mapping_output(entry.payload, entry.payload.primary_output).values.size >= 1_000_000:
+            builder = build_mapping_raw_file_export
+        return builder(
             entry.payload,
             entry.payload.primary_output,
             settings.cached_file_format,
@@ -321,14 +331,17 @@ def render(navigate: Callable[[str], None]) -> None:
                 refresh_all()
                 return
             try:
-                artifact = await run.io_bound(_download_artifact, entry)
+                artifact = await run.io_bound(_download_artifact, entry, file_backed=True)
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 notify(str(exc), type="negative")
                 return
             if artifact is None:
                 notify("The cached download could not be prepared.", type="negative")
                 return
-            ui.download(artifact.data, artifact.filename, artifact.media_type)
+            if isinstance(artifact, FileExportArtifact):
+                download_file(artifact)
+            else:
+                ui.download(artifact.data, artifact.filename, artifact.media_type)
 
         async def open_raw_entry(entry_id: str, destination: str) -> None:
             entry = cache.get(entry_id)
@@ -529,6 +542,10 @@ def render(navigate: Callable[[str], None]) -> None:
                     except (TypeError, ValueError, OverflowError):
                         memory_limit.set_value(cache.max_total_bytes / MIB)
                         return
+                    get_export_settings().cache_memory_limit_mb = cache.max_total_bytes // MIB
+                    bridge = ui.context.client.storage.get("dnascape.preferences_bridge")
+                    if bridge is not None:
+                        bridge.save()
                     if memory_limit.value != cache.max_total_bytes / MIB:
                         memory_limit.set_value(cache.max_total_bytes / MIB)
                     refresh_all()

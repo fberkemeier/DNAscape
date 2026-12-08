@@ -1,6 +1,19 @@
 Release Notes
 =============
 
+0.1.3
+-----
+
+* Added local RAM and cached-history budgets in Settings, with clearer reporting
+  of app memory, available system RAM and safety headroom.
+* Local Mapping now selects exact memory-bounded calculation paths when needed,
+  retaining the selected resolution and avoiding unnecessary dense allocations.
+* Large Mapping downloads use temporary files and direct HTTP transfers instead
+  of storing complete exports and compression copies in RAM. This also applies
+  to cached Mapping results; temporary files are cleaned up after transfer.
+* Reset to defaults now cancels active and pending local simulations, including
+  runs left behind after a page reload, before allowing another simulation.
+
 0.1.2
 -----
 

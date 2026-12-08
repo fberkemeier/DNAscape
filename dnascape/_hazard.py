@@ -219,9 +219,9 @@ class HazardOperator:
 
     def __init__(self, speed_tx, time_grid, resolution=1., periodic=False,
                  radius=2000., backend="auto", *, interpolation="cubic"):
-        from ._resources import ensure_capacity, hosted, working_bytes
+        from ._resources import ensure_capacity, memory_status, working_bytes
         ensure_capacity(np.size(speed_tx) * 192, "Evaluating the space-time replication model")
-        if hosted():
+        if memory_status() is not None:
             self._CACHE_BYTES = min(self._CACHE_BYTES, working_bytes(8 * 1024**2))
             self._CHECKPOINT_BYTES = min(self._CHECKPOINT_BYTES, working_bytes(4 * 1024**2))
         supplied_speed = np.asarray(speed_tx, dtype=float)

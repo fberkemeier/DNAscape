@@ -51,9 +51,15 @@ class BoundedTimingFit:
         columns = max(self.model.delay.size, self.model.shape_count, rows)
         output_bytes = rows * nt * 8
         status = memory_status()
-        block = 64 if status is None else max(1, min(64, (status.available - output_bytes) // max(1, columns * 80)))
-        ensure_capacity(output_bytes + columns * block * 80, "Preparing the Mapping result")
-        result = np.empty((rows, nt))
+        disk_backed = status is not None and output_bytes > status.available // 3
+        reserved = 0 if disk_backed else output_bytes
+        block = 64 if status is None else max(1, min(64, (status.available - reserved) // max(1, columns * 80)))
+        ensure_capacity(reserved + columns * block * 80, "Preparing the Mapping result")
+        if disk_backed:
+            from ._kinetic_tiled import disk_array
+            result = disk_array((rows, nt))
+        else:
+            result = np.empty((rows, nt))
         for start in range(0, nt, block):
             check_cancelled()
             _, fitted, _ = self.fields(p, start, start + block, need_state=False)

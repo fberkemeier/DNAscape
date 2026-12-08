@@ -17,6 +17,7 @@ from nicegui import ui
 from app import background as run
 from dnascape._resources import ensure_single_source, hosted
 
+from app.file_downloads import download_file
 from app.notifications import notify
 from app.data_filter_controls import DataFilterControls
 from dnascape.workflows.mapping_filter import MappingFilterSettings, compatible_filter_dependence, filtered_speed_settings
@@ -71,6 +72,8 @@ from app.mapping_exports import (
     mapping_output_dependence_suffix,
     build_mapping_comparison_raw_export,
     build_mapping_raw_export,
+    build_mapping_raw_file_export,
+    select_mapping_output,
 )
 from app.mapping_service import (
     MappingRequest,
@@ -5151,11 +5154,24 @@ def render(_navigate: Callable[[str], None]) -> None:
                             named,
                             controls=controls,
                         )
+                        # Large raw files are formatted on disk and fetched over
+                        # HTTP, rather than copied into history and the live socket.
+                        if open_in is None and not selection.output_key.startswith(_COMPARISON_PREFIX):
+                            key = _resolved_output_key(named.result, selection.output_key)
+                            selected = select_mapping_output(named.result, key)
+                            if selected.values.size >= 1_000_000:
+                                prepared = await run.io_bound(
+                                    build_mapping_raw_file_export, named.result, key,
+                                    selection.file_type, filename=selection.file_name,
+                                    compression=selection.compression,
+                                )
+                                download_file(prepared)
+                                return
                         artifact, output_key = await build_named_raw_artifact(
                             named,
                             selection,
                         )
-                    except (RuntimeError, TypeError, ValueError) as exc:
+                    except (OSError, RuntimeError, TypeError, ValueError) as exc:
                         notify(str(exc), type="negative")
                         return
                     if open_in is not None:

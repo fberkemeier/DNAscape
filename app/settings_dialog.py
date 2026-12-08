@@ -8,24 +8,28 @@ from typing import Any
 
 from nicegui import ui
 
+from app.color_controls import configure_color_picker
 from app.export_settings import (
     CACHE_FILE_FORMAT_OPTIONS,
     COMPRESSION_OPTIONS,
     DEFAULT_CONVERSION_MEMORY_LIMIT_MB,
-    MAX_CONVERSION_MEMORY_LIMIT_MB,
+    MAX_CACHE_MEMORY_LIMIT_MB,
     MAX_CONTROL_FONT_SIZE_PX,
-    MIN_CONTROL_FONT_SIZE_PX,
-    MIN_PREVIEW_POINTS,
+    MAX_CONVERSION_MEMORY_LIMIT_MB,
+    MAX_MEMORY_LIMIT_GIB,
     MAX_PREVIEW_POINTS,
+    MIN_CONTROL_FONT_SIZE_PX,
+    MIN_MEMORY_LIMIT_GIB,
+    MIN_PREVIEW_POINTS,
     ExportSettings,
     get_export_settings,
 )
-from app.color_controls import configure_color_picker
 from app.field_hints import field_hint
 from app.icons import RESET_ICON
 from app.notifications import notify
 from app.result_naming import NAME_STYLE_OPTIONS
 from app.theme import normalize_theme_color
+from dnascape._resources import MIB, MemoryPolicy, hosted, local_memory_status, memory_status
 
 
 @dataclass
@@ -34,6 +38,7 @@ class SettingsDialog:
     controls: dict[str, Any]
     apply_button: Any = None
     _applied_values: dict[str, Any] = field(default_factory=dict, repr=False)
+    _refresh_memory: Callable[[], None] | None = field(default=None, repr=False)
 
     @property
     def has_changes(self) -> bool:
@@ -52,12 +57,16 @@ class SettingsDialog:
         }
         for key, control in self.controls.items():
             control.set_value(getattr(settings, key))
+        if self._refresh_memory is not None:
+            self._refresh_memory()
         self.refresh_apply()
 
     def restore_defaults(self) -> None:
         defaults = ExportSettings()
         for key, control in self.controls.items():
             control.set_value(getattr(defaults, key))
+        if self._refresh_memory is not None:
+            self._refresh_memory()
         self.refresh_apply()
 
     def open(self) -> None:
@@ -103,40 +112,12 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
             ).mark("settings-close")
         with ui.column().classes("dn-settings-section"):
             ui.label("Interface").classes("dn-setting-group-title")
-            switch("preserve_page_state", "Keep settings and results between pages", "settings-preserve-page-state")
-            switch("show_examples", "Example links", "settings-show-examples")
-            switch("show_field_hints", "Field hover hints", "settings-show-field-hints")
-            switch("show_help", "Field help", "settings-show-help")
-            switch("dev_mode", "Developer mode", "settings-dev-mode")
-        with ui.column().classes("dn-settings-section"):
-            ui.label("Files and exports").classes("dn-setting-group-title")
-            with ui.element("div").classes("dn-settings-grid"):
-                controls["plot_dpi"] = (
-                    ui.number(label="Plot export DPI", value=settings.plot_dpi, min=72, max=384, step=24)
-                    .props("dense").classes("dn-field").mark("settings-plot-dpi")
-                )
-                select("raw_compression", "Raw data compression", COMPRESSION_OPTIONS, "settings-raw-compression")
-                select("result_name_style", "Result and file names", NAME_STYLE_OPTIONS, "settings-result-name-style")
-                select("cached_file_format", "Cached file type", CACHE_FILE_FORMAT_OPTIONS, "settings-cached-file-format")
-                select("cached_compression", "Cached compression", COMPRESSION_OPTIONS, "settings-cached-compression")
-                controls["conversion_memory_limit_mb"] = (
-                    ui.number(
-                        label="Conversion memory limit (MB)",
-                        value=settings.conversion_memory_limit_mb,
-                        min=DEFAULT_CONVERSION_MEMORY_LIMIT_MB,
-                        max=MAX_CONVERSION_MEMORY_LIMIT_MB,
-                        step=64,
-                        validation={
-                            f"Enter a whole number from {DEFAULT_CONVERSION_MEMORY_LIMIT_MB} "
-                            f"to {MAX_CONVERSION_MEMORY_LIMIT_MB:,}.": lambda value: (
-                                value is not None
-                                and DEFAULT_CONVERSION_MEMORY_LIMIT_MB <= value <= MAX_CONVERSION_MEMORY_LIMIT_MB
-                                and float(value).is_integer()
-                            ),
-                        },
-                    ).props("dense").classes("dn-field").mark("settings-conversion-memory-limit")
-                )
-                field_hint(controls["conversion_memory_limit_mb"], "Working-memory budget for converting genomic tracks.")
+            with ui.element("div").classes("dn-settings-interface-grid"):
+                switch("preserve_page_state", "Keep settings and results between pages", "settings-preserve-page-state")
+                switch("show_examples", "Example links", "settings-show-examples")
+                switch("show_field_hints", "Field hover hints", "settings-show-field-hints")
+                switch("show_help", "Field help", "settings-show-help")
+                switch("dev_mode", "Developer mode", "settings-dev-mode")
         with ui.column().classes("dn-settings-section"):
             ui.label("Visualisation").classes("dn-setting-group-title")
             with ui.element("div").classes("dn-settings-grid"):
@@ -176,6 +157,95 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
                     },
                 ).props("dense").classes("dn-field").mark("settings-preview-points")
                 field_hint(controls["preview_points"], "Maximum points shown per curve in the visible range.")
+        with ui.column().classes("dn-settings-section"):
+            ui.label("Files and exports").classes("dn-setting-group-title")
+            with ui.element("div").classes("dn-settings-grid"):
+                controls["plot_dpi"] = (
+                    ui.number(label="Plot export DPI", value=settings.plot_dpi, min=72, max=384, step=24)
+                    .props("dense").classes("dn-field").mark("settings-plot-dpi")
+                )
+                select("raw_compression", "Raw data compression", COMPRESSION_OPTIONS, "settings-raw-compression")
+                select("result_name_style", "Result and file names", NAME_STYLE_OPTIONS, "settings-result-name-style")
+                select("cached_file_format", "Cached file type", CACHE_FILE_FORMAT_OPTIONS, "settings-cached-file-format")
+                select("cached_compression", "Cached compression", COMPRESSION_OPTIONS, "settings-cached-compression")
+        with ui.column().classes("dn-settings-section").mark("settings-memory-section"):
+            ui.label("Memory").classes("dn-setting-group-title")
+            switch("automatic_memory_budget", "Automatic RAM budget", "settings-automatic-memory-budget")
+            with ui.element("div").classes("dn-settings-grid"):
+                controls["memory_limit_gib"] = ui.number(
+                    label="Maximum RAM (GiB)", value=settings.memory_limit_gib,
+                    min=MIN_MEMORY_LIMIT_GIB, max=MAX_MEMORY_LIMIT_GIB, step=0.5,
+                    validation={
+                        f"Enter a value from {MIN_MEMORY_LIMIT_GIB} to {MAX_MEMORY_LIMIT_GIB:,.0f}.": lambda value: (
+                            value is not None and MIN_MEMORY_LIMIT_GIB <= value <= MAX_MEMORY_LIMIT_GIB
+                        ),
+                    },
+                ).props("dense").classes("dn-field").mark("settings-memory-limit")
+                controls["cache_memory_limit_mb"] = ui.number(
+                    label="Cache allowance (MiB)", value=settings.cache_memory_limit_mb,
+                    min=0, max=MAX_CACHE_MEMORY_LIMIT_MB, step=64,
+                    validation={
+                        f"Enter a whole number from 0 to {MAX_CACHE_MEMORY_LIMIT_MB:,}.": lambda value: (
+                            value is not None and 0 <= value <= MAX_CACHE_MEMORY_LIMIT_MB
+                            and float(value).is_integer()
+                        ),
+                    },
+                ).props("dense").classes("dn-field").mark("settings-cache-memory-limit")
+                controls["conversion_memory_limit_mb"] = (
+                    ui.number(
+                        label="Conversion limit (MiB)",
+                        value=settings.conversion_memory_limit_mb,
+                        min=DEFAULT_CONVERSION_MEMORY_LIMIT_MB,
+                        max=MAX_CONVERSION_MEMORY_LIMIT_MB,
+                        step=64,
+                        validation={
+                            f"Enter a whole number from {DEFAULT_CONVERSION_MEMORY_LIMIT_MB} "
+                            f"to {MAX_CONVERSION_MEMORY_LIMIT_MB:,}.": lambda value: (
+                                value is not None
+                                and DEFAULT_CONVERSION_MEMORY_LIMIT_MB <= value <= MAX_CONVERSION_MEMORY_LIMIT_MB
+                                and float(value).is_integer()
+                            ),
+                        },
+                    ).props("dense").classes("dn-field").mark("settings-conversion-memory-limit")
+                )
+                field_hint(controls["conversion_memory_limit_mb"], "Working-memory budget for converting genomic tracks.")
+
+            memory_summary = ui.label().classes("dn-settings-note").mark("settings-memory-status")
+            ui.label(
+                "Automatic uses up to half of system RAM. Budgets guide allocation checks; RAM is not reserved."
+                if not hosted() else
+                "Online memory limits are managed by the server and still apply."
+            ).classes("dn-settings-note")
+            field_hint(controls["automatic_memory_budget"], "Choose a RAM budget automatically and keep system headroom.")
+            field_hint(controls["memory_limit_gib"], "Process RAM budget for allocation checks; not reserved memory.")
+            field_hint(controls["cache_memory_limit_mb"], "Maximum cached history per tab; 0 disables history.")
+
+            def refresh_memory() -> None:
+                automatic = bool(controls["automatic_memory_budget"].value)
+                controls["memory_limit_gib"].set_enabled(not automatic and not hosted())
+                controls["automatic_memory_budget"].set_enabled(not hosted())
+                value = controls["memory_limit_gib"].value
+                if automatic and (value is None or not MIN_MEMORY_LIMIT_GIB <= value <= MAX_MEMORY_LIMIT_GIB):
+                    controls["memory_limit_gib"].set_value(settings.memory_limit_gib)
+                    value = settings.memory_limit_gib
+                if not automatic and (value is None or not MIN_MEMORY_LIMIT_GIB <= value <= MAX_MEMORY_LIMIT_GIB):
+                    memory_summary.set_text("Enter a valid RAM budget.")
+                    return
+                status = (memory_status() if hosted() else
+                          local_memory_status(MemoryPolicy(automatic, float(value or settings.memory_limit_gib))))
+                if status is None:
+                    memory_summary.set_text("RAM monitoring unavailable; install the app dependencies.")
+                    return
+                memory_summary.set_text(
+                    f"Budget {status.limit / 1024**3:.2f} GiB"
+                    f" \u00b7 Python {status.used / 1024**3:.2f} GiB"
+                    + (f" \u00b7 System available {status.system_free / MIB:.0f} MiB"
+                       if status.system_free is not None else "")
+                    + f" \u00b7 Usable after headroom {status.available / MIB:.0f} MiB"
+                )
+
+            controls["automatic_memory_budget"].on_value_change(refresh_memory)
+            controls["memory_limit_gib"].on_value_change(refresh_memory)
         with ui.column().classes("dn-settings-section").mark("settings-navigation-controls"):
             ui.label("Navigation controls").classes("dn-setting-group-title")
             with ui.element("dl").classes("dn-settings-navigation-help"):
@@ -190,7 +260,7 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
                         ui.label(shortcut)
                     with ui.element("dd"):
                         ui.label(description)
-        editor = SettingsDialog(dialog, controls)
+        editor = SettingsDialog(dialog, controls, _refresh_memory=refresh_memory)
 
         def apply() -> None:
             if not editor.has_changes:
@@ -201,6 +271,12 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
                 return
             if not controls["conversion_memory_limit_mb"].validate():
                 notify("Enter a valid conversion memory limit.", type="negative")
+                return
+            if not controls["automatic_memory_budget"].value and not controls["memory_limit_gib"].validate():
+                notify("Enter a valid RAM budget.", type="negative")
+                return
+            if not controls["cache_memory_limit_mb"].validate():
+                notify("Enter a valid cache allowance.", type="negative")
                 return
             if not controls["control_font_size_px"].validate():
                 notify("Enter a valid controls font size.", type="negative")
@@ -215,8 +291,8 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
                 return
             for key, control in controls.items():
                 value = int(control.value) if key in {
-                    "plot_dpi", "conversion_memory_limit_mb", "control_font_size_px", "preview_points",
-                } else theme_color if key == "theme_color" else control.value
+                    "plot_dpi", "conversion_memory_limit_mb", "cache_memory_limit_mb", "control_font_size_px", "preview_points",
+                } else float(control.value) if key == "memory_limit_gib" else theme_color if key == "theme_color" else control.value
                 setattr(settings, key, value)
             editor.load(settings)
             on_apply()

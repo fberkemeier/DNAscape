@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dnascape"
-version = "0.1.2"
+version = "0.1.3"
 description = "DNAscape: tools for modelling and simulating DNA replication kinetics."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,6 +32,7 @@ genomics = [
 ]
 app = [
   "nicegui>=3.12,<4",
+  "psutil>=5.9",
   "py7zr>=1,<2",
   # Vector PDF export needs no Cairo; svglib 1.6 adds its bitmap backend.
   "svglib>=1.5.1,<1.6",
@@ -45,6 +46,7 @@ test = [
   "hatchling>=1.27",
   # Exercise the local NiceGUI interface with its real component tree.
   "nicegui>=3.12,<4",
+  "psutil>=5.9",
   "py7zr>=1,<2",
   "svglib>=1.5.1,<1.6",
   "pybigtools>=0.3,<0.4; python_version >= '3.10' and python_version < '3.14'",

@@ -35,6 +35,11 @@ MAX_CONTROL_FONT_SIZE_PX = 18
 DEFAULT_PREVIEW_POINTS = 1000
 MIN_PREVIEW_POINTS = 100
 MAX_PREVIEW_POINTS = 10000
+DEFAULT_MEMORY_LIMIT_GIB = 4.0
+MIN_MEMORY_LIMIT_GIB = 0.5
+MAX_MEMORY_LIMIT_GIB = 1024.0
+DEFAULT_CACHE_MEMORY_LIMIT_MB = 256
+MAX_CACHE_MEMORY_LIMIT_MB = 2048
 
 
 @dataclass(slots=True)
@@ -52,6 +57,9 @@ class ExportSettings:
     show_help: bool = False
     dev_mode: bool = False
     conversion_memory_limit_mb: int = DEFAULT_CONVERSION_MEMORY_LIMIT_MB
+    automatic_memory_budget: bool = True
+    memory_limit_gib: float = DEFAULT_MEMORY_LIMIT_GIB
+    cache_memory_limit_mb: int = DEFAULT_CACHE_MEMORY_LIMIT_MB
     control_font_size_px: int = DEFAULT_CONTROL_FONT_SIZE_PX
     theme_color: str = "#b03412"
     preview_points: int = DEFAULT_PREVIEW_POINTS
@@ -86,18 +94,21 @@ def snapshot_export_settings() -> ExportSettings:
 
 
 @contextmanager
-def settings_scope(settings: ExportSettings):
+def settings_scope(settings: ExportSettings, *, memory_root_pid=None):
     """Bind an independent copy for one calculation, thread or recipe."""
     token = _SETTINGS_SCOPE.set(replace(settings))
     try:
-        yield get_export_settings()
+        from dnascape._resources import MemoryPolicy, local_memory_scope
+        policy = MemoryPolicy(settings.automatic_memory_budget, settings.memory_limit_gib, memory_root_pid)
+        with local_memory_scope(policy):
+            yield get_export_settings()
     finally:
         _SETTINGS_SCOPE.reset(token)
 
 
-def run_with_settings(settings, callback, args, kwargs):
+def run_with_settings(settings, callback, args, kwargs, memory_root_pid=None):
     """Picklable worker entry point; no UI context crosses the boundary."""
-    with settings_scope(settings):
+    with settings_scope(settings, memory_root_pid=memory_root_pid):
         return callback(*args, **kwargs)
 
 
@@ -107,6 +118,7 @@ def load_export_settings(payload) -> ExportSettings:
     if not isinstance(payload, Mapping):
         return result
     bounded = {"plot_dpi": (72, 384), "conversion_memory_limit_mb": (64, 4096),
+               "cache_memory_limit_mb": (0, MAX_CACHE_MEMORY_LIMIT_MB),
                "control_font_size_px": (12, 18), "preview_points": (100, 10000)}
     choices = {"raw_compression": COMPRESSION_OPTIONS, "cached_compression": COMPRESSION_OPTIONS,
                "cached_file_format": CACHE_FILE_FORMAT_OPTIONS,
@@ -118,6 +130,9 @@ def load_export_settings(payload) -> ExportSettings:
             low, high = bounded[item.name]
             if type(value) in (int, float) and low <= value <= high and float(value).is_integer():
                 setattr(result, item.name, int(value))
+        elif item.name == "memory_limit_gib":
+            if type(value) in (int, float) and MIN_MEMORY_LIMIT_GIB <= value <= MAX_MEMORY_LIMIT_GIB:
+                result.memory_limit_gib = float(value)
         elif item.name in choices:
             if isinstance(value, str) and value in choices[item.name]:
                 setattr(result, item.name, value)
@@ -175,6 +190,11 @@ __all__ = [
     "DEFAULT_PREVIEW_POINTS",
     "MIN_PREVIEW_POINTS",
     "MAX_PREVIEW_POINTS",
+    "DEFAULT_MEMORY_LIMIT_GIB",
+    "MIN_MEMORY_LIMIT_GIB",
+    "MAX_MEMORY_LIMIT_GIB",
+    "DEFAULT_CACHE_MEMORY_LIMIT_MB",
+    "MAX_CACHE_MEMORY_LIMIT_MB",
     "MAX_CONVERSION_MEMORY_LIMIT_MB",
     "MAX_CONTROL_FONT_SIZE_PX",
     "MIN_CONTROL_FONT_SIZE_PX",

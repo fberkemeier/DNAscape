@@ -45,6 +45,9 @@ class PageActivity:
         self._notify()
         return run
 
+    def is_current(self, slug: str, run: PageRun) -> bool:
+        return self._runs.get(slug) is run
+
     def finish(self, slug: str, run: PageRun, *, success: bool) -> None:
         if self._runs.get(slug) is not run:
             return
@@ -69,12 +72,15 @@ class PageActivity:
             run.indicator = None
             self._notify()
 
-    def reset(self) -> None:
-        for run in self._runs.values():
+    def reset(self, *, notify: bool = True) -> None:
+        for run in tuple(self._runs.values()):
+            run.stopped = True
+            run.indicator = None
             if run.running and run.cancel is not None:
                 run.cancel()
         self._runs.clear()
-        self._notify()
+        if notify:
+            self._notify()
 
 
 def current_page_activity() -> PageActivity:
@@ -85,4 +91,13 @@ def current_page_activity() -> PageActivity:
     if not isinstance(activity, PageActivity):
         activity = PageActivity()
         storage["dnascape_page_activity"] = activity
+
+        def release_client() -> None:
+            # Delete follows the reconnect grace period. A temporary socket
+            # disconnect must not terminate a recoverable calculation.
+            activity.reset(notify=False)
+            activity.on_change = None
+            activity.is_page_active = None
+
+        context.client.on_delete(release_client)
     return activity
