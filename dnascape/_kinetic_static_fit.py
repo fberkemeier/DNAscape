@@ -8,7 +8,118 @@ from ._hazard_static import StationaryHazard
 from ._kinetic_tail import eventual_sources
 from ._kinetic_tiled import TiledKineticFit
 from ._resources import ensure_capacity, working_bytes
-from .utils import check_cancelled, measured_work_phase
+from .utils import check_cancelled, measured_work_phase, report_measured_work
+
+
+class FixedSpatialHazard(StationaryHazard):
+    """Stationary cones when only the source amplitudes are fitted.
+
+    Both endpoints depend only on the speed. Batch adjacent time slices and
+    retain their interpolation coefficients within the existing cache budget.
+    The reverse pass needs only these coefficients and the sign of the hazard,
+    never the masses, moments or a second prediction.
+    """
+
+    def _blocks(self):
+        # Keep the scattered reads and their temporary arrays small enough
+        # for cache, even when the spatial grid spans a chromosome.
+        block = max(1, min(64, 16384 // self.receiver_count))
+        for k in range(1, len(self.t), block):
+            check_cancelled()
+            yield slice(k, k + block), self.t[k:k + block, None]
+
+    def _endpoint(self, times, direction, first):
+        key = direction, first
+        cached = self._geometry.get(key)
+        if cached is not None:
+            return cached
+        position = self._inverse(self.yc + direction * times)
+        limit = self.centers + direction * self.cap
+        clip = np.maximum if direction < 0 else np.minimum
+        clip(position, limit, out=position)
+        turns = None
+        if self.periodic:
+            turns = np.floor(position / self.length)
+            position -= turns * self.length
+        cell = (position / self.dx).astype(np.intp)
+        np.clip(cell, 0, self.n - 1, out=cell)
+        h = position - cell * self.dx
+        q = self.y[cell] * h + .5 * self.slow[cell] * h * h
+        data = cell, h, q, turns
+        size = sum(a.nbytes for a in data if a is not None) + 640
+        if self.recorded and self._geometry_bytes + size <= self._cache_bytes:
+            self._geometry[key] = data
+            self._geometry_bytes += size
+        return data
+
+    def _integrals(self, geometry):
+        cell, h, q, turns = geometry
+        amplitude = self.rate[cell]
+        mass = self.mass[cell] + h * amplitude
+        moment = self.moment[cell] + q * amplitude
+        if turns is not None:
+            moment += turns * self.moment[-1]
+            moment += .5 * turns * (turns - 1.) * self.y[-1] * self.mass[-1]
+            moment += turns * self.y[-1] * mass
+            mass += turns * self.mass[-1]
+        return mass, moment
+
+    def forward(self, rate, record=False):
+        ensure_capacity(len(self.t) * self.receiver_count * 64 + self.n * 128,
+                        "Evaluating replication timing")
+        self.recorded = record
+        self.rate = np.asarray(rate, dtype=float)
+        if self.rate.shape != (self.n,) or np.any(~np.isfinite(self.rate)) or np.any(self.rate < 0):
+            raise ValueError("Stationary initiation must be a non-negative spatial vector.")
+        self.mass = np.r_[0., np.cumsum(self.rate * self.dx)]
+        self.moment = np.r_[0., np.cumsum(self.rate * (
+            self.y[:-1] * self.dx + .5 * self.slow * self.dx ** 2))]
+        mass, moment, self.center = self._prefix(self.centers)
+        out = np.zeros((len(self.t), self.receiver_count))
+        for selected, times in self._blocks():
+            ml, ql = self._integrals(self._endpoint(times, -1, selected.start))
+            mr, qr = self._integrals(self._endpoint(times, 1, selected.start))
+            distance = self.yc * (2 * mass - ml - mr) + ql + qr - 2 * moment
+            np.maximum(times * (mr - ml) - distance, 0., out=out[selected])
+            report_measured_work(min(selected.stop - 1, len(self.t) - 1) / (len(self.t) - 1))
+        self.active = out > 0 if record else None
+        return out
+
+    def backward(self, gradient, with_speed=False):
+        if with_speed or not self.recorded:
+            raise RuntimeError("Record the fixed-speed prediction before differentiating initiation.")
+        gradient = np.asarray(gradient)
+        if gradient.shape != self.active.shape:
+            raise ValueError("Hazard gradient must match (time, position).")
+        gm, gq, gi = np.zeros(self.n + 1), np.zeros(self.n + 1), np.zeros(self.n)
+
+        def scatter(geometry, a, b):
+            cell, h, q, turns = geometry
+            if turns is not None:
+                gm[-1] += np.sum(turns * a + .5 * turns * (turns - 1.) * self.y[-1] * b)
+                gq[-1] += np.sum(turns * b)
+                a = a + turns * self.y[-1] * b
+            j = cell.ravel()
+            gm[:-1] += np.bincount(j, a.ravel(), minlength=self.n)
+            gq[:-1] += np.bincount(j, b.ravel(), minlength=self.n)
+            gi[:] += np.bincount(j, (h * a + q * b).ravel(), minlength=self.n)
+
+        center = np.zeros(self.receiver_count)
+        for selected, times in self._blocks():
+            g = gradient[selected] * self.active[selected]
+            scatter(self._endpoint(times, -1, selected.start), g * (self.yc - times), -g)
+            scatter(self._endpoint(times, 1, selected.start), g * (self.yc + times), -g)
+            center += g.sum(axis=0)
+        cell, h, _, _, q = self.center
+        scatter((cell, h, q, None), -2 * center * self.yc, 2 * center)
+        gi += self.dx * np.cumsum(gm[:0:-1])[::-1]
+        gi += np.cumsum(gq[:0:-1])[::-1] * (
+            self.y[:-1] * self.dx + .5 * self.slow * self.dx ** 2)
+        return gi, None
+
+    def release_working(self):
+        self.active = self.center = None
+        super().release_working()
 
 
 class StaticInitiationTiming(TiledKineticFit):
@@ -49,7 +160,7 @@ class StaticInitiationTiming(TiledKineticFit):
         while self.operators and self.operator_bytes + cost > self.operator_budget:
             _, (_, released) = self.operators.popitem(last=False)
             self.operator_bytes -= released
-        operator = StationaryHazard(
+        operator = FixedSpatialHazard(
             self.speed[indices], self.model.clock, self.dx, periodic, self.radius,
             receivers=core, cache_bytes=self.geometry_budget,
         )

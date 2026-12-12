@@ -39,6 +39,8 @@ class TiledKineticFit:
         self.observation, self.observed, self.valid = observation, observed, valid
         self.mean_fraction, self.offset, self.scale_loss = mean_fraction, offset, scale_loss
         self.static, self.stationary, self.backend = static, stationary, backend
+        self.variable_speed = (backend == "auto" and np.size(supplied) > 1
+                               and getattr(model, "target", None) == "initiation_rate")
         self.count = int(valid.sum())
         self.projection = None
         self.halo = int(np.ceil(self.radius / self.dx)) + 8
@@ -162,8 +164,9 @@ class TiledKineticFit:
         from ._hazard import HazardOperator
         from ._hazard_fft import ConstantSpeedConvolution
         from ._hazard_stationary_source import StationarySourceHazard
-        from ._hazard_transport import FastTransportHazard
-        from ._kinetic_fit import _StaticHazardAdapter, _uniform_space
+        from ._kinetic_fit import _StaticHazardAdapter, _transport_type, _uniform_space
+
+        temporal_speed = self.variable_speed and _uniform_space(self.supplied)
 
         args = (speed, self.model.clock, self.dx, periodic, self.radius)
         cacheable = (
@@ -185,19 +188,22 @@ class TiledKineticFit:
             return operator
 
         if self.stationary:
-            candidate = StationarySourceHazard(*args,
-                                              differentiate_speed=self.model.target == "fork_speed")
+            if temporal_speed:
+                from ._kinetic_ir_t import TemporalStationary
+                candidate = TemporalStationary(*args, differentiate_speed=False)
+            else:
+                candidate = StationarySourceHazard(*args, differentiate_speed=self.model.target == "fork_speed")
             if len(self.model.clock) * candidate.length <= 24_000_000:
                 return remember(candidate)
         if self.static:
-            return _StaticHazardAdapter(*args)
+            return _StaticHazardAdapter(*args, fixed_speed=self.variable_speed)
         if self.backend == "auto" and self.model.target == "initiation_rate":
             if self.constant_convolution_fits(speed.shape[1], periodic):
                 return remember(ConstantSpeedConvolution(*args))
             if ConstantSpeedConvolution.applicable(speed, self.model.clock):
                 return remember(ConstantSpeedConvolution(*args))
         if self.backend == "auto":
-            operator = FastTransportHazard(
+            operator = _transport_type(self.variable_speed, temporal_speed)(
                 *args, uniform_speed=self.model.target == "initiation_rate" or self.model.form in {"scalar", "t"},
                 differentiate_speed=self.model.target == "fork_speed",
             )
@@ -222,6 +228,10 @@ class TiledKineticFit:
     def prepare_geometry(self, p):
         from scipy.fft import next_fast_len
 
+        if self.variable_speed and self.steps is not None:
+            # This evaluator lives for one fixed clock. Its speeds, step
+            # counts and halo are independent of all initiation proposals.
+            return
         maximum_tile = max(len(indices) for indices, *_ in self.tiles())
         stationary_size = len(self.model.clock) * next_fast_len(
             maximum_tile + min(maximum_tile - 1, int(np.ceil(self.radius / self.dx + .5))))
@@ -236,10 +246,29 @@ class TiledKineticFit:
         # Use one global temporal stepping plan on every tile.
         nt = len(self.model.clock)
         maximum, change = np.zeros(nt), np.zeros(nt - 1)
-        for first in range(0, self.model.n, 16384):
+        size, width = self.model.n, 16384
+        if self.variable_speed:
+            from ._kinetic_fit import _supplied_on_clock
+            from ._resources import ensure_capacity, working_bytes
+
+            # Only the prescribed speed is needed. Bound the interpolation
+            # workspace even if the timing clock was extended substantially.
+            width = min(width, max(1, working_bytes(64 * 1024**2) // (64 * nt)))
+            supplied = np.asarray(self.supplied)
+            size = supplied.shape[0]
+            ensure_capacity(min(width, size) * nt * 64, "Preparing fork travel times")
+        for first in range(0, size, width):
             check_cancelled()
-            indices = np.arange(first, min(self.model.n, first + 16384))
-            *_, speed = self.fields(p, indices)
+            if self.variable_speed:
+                block = supplied[first:first + width]
+                speed = _supplied_on_clock(block, self.model.clock, self.native_clock,
+                                           len(block), self.dt, "fork_speed", positive=True)
+                if speed.strides[0] == 0:
+                    maximum = np.maximum(maximum, np.max(speed[0]))
+                    continue
+            else:
+                indices = np.arange(first, min(size, first + width))
+                *_, speed = self.fields(p, indices)
             maximum = np.maximum(maximum, np.max(speed, axis=1))
             change = np.maximum(change, np.max(
                 np.abs(speed[1:] - speed[:-1]) / (speed[1:] + speed[:-1]), axis=1))
@@ -268,6 +297,13 @@ class TiledKineticFit:
         if parent.baseline_index is not None:
             gradient[parent.baseline_index] += g[local.baseline_index]
 
+    def evaluate_retaining(self, p, need_gradient, enforce_completion,
+                           completion_tolerance, *, retain_gradient=True):
+        # Prescribed speed lets us finish the rate gradient while its travel
+        # maps are hot. A mean-fraction residual still needs all tiles first.
+        differentiate = need_gradient or (self.variable_speed and retain_gradient and not self.mean_fraction)
+        return self.evaluate(p, differentiate, enforce_completion, completion_tolerance)
+
     def evaluate(self, p, need_gradient, enforce_completion, completion_tolerance):
         from ._kinetic_fit import _trapz_weights
 
@@ -277,7 +313,9 @@ class TiledKineticFit:
         weights = _trapz_weights(self.model.clock)
         prediction = np.zeros_like(self.observed)
         timing = np.empty(n)
-        final_survival, final_rate, sensitivity = np.empty(n), np.empty(n), np.empty(n)
+        final_survival, final_rate = np.empty(n), np.empty(n)
+        need_sensitivity = not self.variable_speed or self.model.form == "x" and self.observation == "timing"
+        sensitivity = np.empty(n) if need_sensitivity else None
         gradient = np.zeros(self.model.count)
         # A mean-fraction observation couples all receivers. Obtain that one
         # temporal residual first, then apply its adjoint in a second pass.
@@ -295,13 +333,20 @@ class TiledKineticFit:
                 middle = start + width * (.5 if differentiate else 1.)
                 with measured_work_phase(start, middle):
                     hazard = operator.forward(rate, record=differentiate)
-                survival = np.exp(-np.maximum(hazard, 0.))
-                current = survival[:, core]
+                if self.variable_speed:
+                    # Only receiving positions contribute to this tile's loss.
+                    survival = np.negative(hazard[:, core])
+                    np.exp(survival, out=survival)
+                    current = survival
+                else:
+                    survival = np.exp(-np.maximum(hazard, 0.))
+                    current = survival[:, core]
                 if iteration == 0:
                     timing[destination] = weights @ current + self.offset
                     final_survival[destination] = current[-1]
                     final_rate[destination] = rate[-1, core]
-                    sensitivity[destination] = np.einsum("t,tx,tx->x", weights, hazard[:, core], current)
+                    if need_sensitivity:
+                        sensitivity[destination] = np.einsum("t,tx,tx->x", weights, hazard[:, core], current)
                     if self.observation == "timing":
                         prediction[destination] = timing[destination]
                     elif self.mean_fraction:

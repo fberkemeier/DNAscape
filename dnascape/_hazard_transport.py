@@ -526,7 +526,8 @@ class FastTransportHazard(HazardOperator):
         self._active = raw > 0.0 if record else None
         return monotone
 
-    def backward(self, dH, with_speed=True, *, with_rate=True):
+    def _field_pullback(self, dH, with_speed, *, shifted_rows=None):
+        """Reverse the hazard limiter and finite-radius boundary corrections."""
         if with_speed and not self.differentiate_speed:
             raise ValueError("This operator recorded prescribed speed; request only its initiation derivative.")
         if self._fields is None:
@@ -542,7 +543,7 @@ class FastTransportHazard(HazardOperator):
             g = accumulated
         g = g * self._active
         gp, gm = -g.copy(), g.copy()
-        gu = [np.zeros_like(g), np.zeros_like(g)] if self.labelled else [None, None]
+        gu = [np.zeros_like(g), np.zeros_like(g)] if self.labelled and with_speed else [None, None]
         gtravel = np.zeros(len(self.t))
         gc = np.zeros_like(g) if self.capped else None
         if self.capped:
@@ -551,7 +552,8 @@ class FastTransportHazard(HazardOperator):
                 ((1.0, plus, uplus), (-1.0, minus, uminus))
             ):
                 su, sd = shifted[j]
-                gsu, gsd = np.zeros_like(g), np.zeros_like(g)
+                gsu = np.zeros_like(g) if with_speed and self.labelled else None
+                gsd = np.zeros_like(g)
                 for k in range(1, len(self.t)):
                     check_cancelled()
                     lo, hi, w, denominator, active = self._root(k, labels, su, direction)
@@ -588,7 +590,8 @@ class FastTransportHazard(HazardOperator):
                     if with_speed and self.labelled:
                         gu[j] += self._shift(gsu, direction, adjoint=True)
                     continue
-                for k in range(len(self.t)):
+                required = range(len(self.t)) if shifted_rows is None else shifted_rows[direction]
+                for k in required:
                     _, record = self._potential_sample(
                         potential[k] - cumulative[k], positions, 0.0, direction, with_position=False
                     )
@@ -598,6 +601,10 @@ class FastTransportHazard(HazardOperator):
                     if with_speed and self.labelled:
                         _, label_record = self._label_sample(labels[k], positions)
                         gu[j][k] += self._label_pullback(gsu[k], label_record)[0]
+        return gp, gm, gu, gtravel, gc
+
+    def backward(self, dH, with_speed=True, *, with_rate=True):
+        gp, gm, gu, gtravel, gc = self._field_pullback(dH, with_speed)
         prefix_gradient = np.zeros_like(self._prefix) if with_rate else None
         speed_gradient = (
             np.zeros_like(self.speed) if with_speed else np.broadcast_to(0.0, self.speed.shape)

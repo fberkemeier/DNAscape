@@ -1,6 +1,15 @@
 Release Notes
 =============
 
+0.1.5
+-----
+
+* Accelerated initiation rate fitting from replication timing or replicated
+  fraction when fork speed varies in space, time or both. The improvements
+  cover constant, spatial, temporal and space–time initiation rates.
+* Reused fork travel calculations across iterations and reduced repeated
+  work when fitting large regions in blocks.
+
 0.1.4
 -----
 
