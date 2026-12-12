@@ -72,6 +72,7 @@ from app.preview_plotting import (
     axis_limits_from_controls,
     bind_preview_settings_updates,
     build_preview_plot_options,
+    heatmap_palette_from_controls,
     histogram_x_limits_from_controls,
     nice_linear_limits,
     _logarithmic_data_limits,
@@ -160,6 +161,7 @@ _VALUE_SCALING = {
 _SMOOTHING_MODES = {
     "none": "Off",
     "moving_average": "Moving average",
+    "gaussian": "Gaussian",
 }
 _POLISHABLE_FORMS = frozenset({"x", "t", "xt", "track"})
 _FEATURES = {
@@ -763,7 +765,8 @@ def _preview_options(
     point_count = min(values.size, x_axis.size)
     values = values[:point_count]
     x_axis = x_axis[:point_count]
-    plot_type = "Histogram" if controls is not None and controls.view.value == "Histogram" else "Line"
+    requested_view = str(controls.view.value) if controls is not None else "Default"
+    plot_type = requested_view if requested_view in {"Histogram", "Heatmap"} else "Line"
     if plot_type == "Line" and point_count > preview_point_limit():
         sample = np.linspace(0, point_count - 1, preview_point_limit(), dtype=int)
         values = values[sample]
@@ -780,6 +783,9 @@ def _preview_options(
             log_x=bool(controls.log_x.value),
             invert_x=bool(controls.invert_x.value),
             x_limits=axis_limits_from_controls(controls, "x"),
+            z_limits=axis_limits_from_controls(controls, "z"),
+            log_z=bool(controls.log_z.value),
+            invert_z=bool(controls.invert_z.value),
             histogram_bin_size=controls.histogram_bin_size.value,
             histogram_x_limits=histogram_x_limits_from_controls(
                 controls, log_x=bool(controls.log_x.value),
@@ -794,17 +800,21 @@ def _preview_options(
             line_type=str(controls.line_type.value),
             aspect_ratio=controls.aspect_ratio.value,
         )
+    if plot_type == "Heatmap" and options.get("z_limits") is None:
+        lower = preview.minimum_positive if controls is not None and controls.log_z.value else preview.minimum
+        if lower is not None and preview.maximum is not None and lower < preview.maximum:
+            options["z_limits"] = (float(lower), float(preview.maximum))
     result = build_preview_plot_options(
         plot_type=plot_type,
         title="Prepared profile",
         x_label=str(controls.x_axis_label.value or "") if controls is not None else "Position (kb)",
         y_label=str(controls.y_axis_label.value or "") if controls is not None else value_label,
         color=str(controls.primary_color.value) if controls is not None else "#b03412",
-        palette="viridis",
+        palette=heatmap_palette_from_controls(controls) if controls is not None else "viridis",
         histogram_bins=int(controls.histogram_bins.value) if controls is not None else 40,
         density=bool(controls.density.value) if controls is not None else False,
         show_legend=bool(controls.show_legend.value) if controls is not None else False,
-        show_colorbar=False,
+        show_colorbar=bool(controls.colorbar.value) if controls is not None else False,
         log_y=bool(controls.log_y.value) if controls is not None else False,
         invert_y=bool(controls.invert_y.value) if controls is not None else False,
         y_limits=(
@@ -813,7 +823,7 @@ def _preview_options(
             and controls.y_minimum.value is not None and controls.y_maximum.value is not None
             else None
         ),
-        series_label=series_label,
+        series_label=value_label if plot_type == "Heatmap" else series_label,
         values=values,
         x_axis=x_axis,
         show_grid=bool(controls.show_grid.value) if controls is not None else False,
@@ -1053,6 +1063,89 @@ def _converted_preview_data(result: DataConversionResult, *, log_x: bool = False
     return refine(None, None)["data"]
 
 
+def _converted_heatmap_preview_data(
+    result: DataConversionResult,
+    controls: PreviewSettingsControls,
+    options: Mapping[str, Any],
+    *,
+    automatic_y_limits: bool,
+) -> DetailedPreviewData:
+    """Rasterise streamed native samples without retaining a full converted array."""
+
+    points = _converted_preview_data(result, log_x=bool(controls.log_x.value))
+    # A refinement runs in a worker. Retain ordinary values, rather than reading
+    # changing UI controls while the user edits the next preview.
+    snapshot = SimpleNamespace(**{
+        name: SimpleNamespace(value=value.value) if hasattr(value, "value") else value
+        for name, value in vars(controls).items()
+    })
+    snapshot._navigation = SimpleNamespace(
+        ranges=dict(controls._navigation.ranges),
+        source_limits=dict(controls._navigation.source_limits),
+    )
+    snapshot._automatic_axes = set(controls._automatic_axes) - {"z"}
+    scale = options["visualMap"]
+    for endpoint, key in (("minimum", "min"), ("maximum", "max")):
+        value = float(scale[key])
+        if controls.log_z.value:
+            value = 10.0 ** value
+        getattr(snapshot, f"z_{endpoint}").value = value
+
+    original_data = options["series"][0]["data"]
+    original_render = options["series"][0][":renderItem"]
+    original_hover = options["series"][1]["data"]
+
+    def refine(x_view: Any, y_view: Any) -> dict[str, Any]:
+        native = points.refine(x_view, y_view)["data"]
+        pairs = np.asarray(native, dtype=float)
+        coverage = getattr(native, "coverage", None)
+        buffer = coverage.get("x") if coverage else x_view
+        if buffer is not None:
+            # Line detail retains an overview outside the prefetched window.
+            # Raster pixels must instead cover a uniformly spaced local tile.
+            lower, upper = sorted(buffer)
+            indices = np.flatnonzero((pairs[:, 0] >= lower) & (pairs[:, 0] <= upper))
+            if indices.size:
+                pairs = pairs[max(0, indices[0] - 1):min(len(pairs), indices[-1] + 2)]
+        if pairs[0, 0] > pairs[-1, 0]:
+            pairs = pairs[::-1]
+        native_step = abs(float(result.preview.x[-1] - result.preview.x[0])) / max(1, result.preview.total_count - 1)
+        count = min(preview_point_limit() * 3, max(2, round((pairs[-1, 0] - pairs[0, 0]) / native_step) + 1)) if native_step else len(pairs)
+        axis = np.linspace(pairs[0, 0], pairs[-1, 0], count)
+        values = np.interp(axis, pairs[:, 0], pairs[:, 1])
+        preview = replace(result.preview, x=axis, values=values)
+        detail = _preview_options(preview, snapshot, automatic_y_limits=automatic_y_limits)
+        raster = detail["series"][0]
+        bounds = list(raster["data"][0])
+        xmin, ymin, xmax, ymax = bounds
+        # Keep the coarse image visible while navigating beyond a prepared tile.
+        # Clip it out beneath the tile so true missing values stay transparent.
+        render = (
+            "(params,api)=>{"
+            f"const base=({original_render})(params,api);"
+            f"const detail=({raster[':renderItem']})(params,{{coord:api.coord,value:i=>{bounds!r}[i]}});"
+            f"const a=api.coord([{xmin!r},{ymin!r}]),b=api.coord([{xmax!r},{ymax!r}]);"
+            "const tile={x:Math.min(a[0],b[0]),y:Math.min(a[1],b[1]),width:Math.abs(b[0]-a[0]),height:Math.abs(b[1]-a[1])};"
+            "const s={x:base.x,y:base.y,width:base.style.width*base.scaleX,height:base.style.height*base.scaleY};"
+            "const right=tile.x+tile.width,bottom=tile.y+tile.height;"
+            "const pieces=[{x:s.x,y:s.y,width:s.width,height:tile.y-s.y},"
+            "{x:s.x,y:bottom,width:s.width,height:s.y+s.height-bottom},"
+            "{x:s.x,y:tile.y,width:tile.x-s.x,height:tile.height},"
+            "{x:right,y:tile.y,width:s.x+s.width-right,height:tile.height}];"
+            "return {type:'group',x:0,y:0,scaleX:1,scaleY:1,children:["
+            "...pieces.filter(r=>r.width>0&&r.height>0).map(r=>({type:'group',x:0,y:0,scaleX:1,scaleY:1,"
+            "clipPath:{type:'rect',shape:r},children:[{...base,style:{...base.style}}]})),detail]};}"
+        )
+        hover = [row for row in original_hover if row[5] < xmin or row[3] > xmax]
+        return {
+            "data": DetailedPreviewData(original_data, refine, coverage=coverage),
+            ":renderItem": render,
+            "hoverData": hover + detail["series"][1]["data"],
+        }
+
+    return DetailedPreviewData(options["series"][0]["data"], refine)
+
+
 def _number(control: Any, label: str) -> float:
     try:
         value = float(control.value)
@@ -1128,6 +1221,7 @@ def render(_navigate: Callable[[str], None]) -> None:
         "interpolation": "none",
         "smoothing_mode": "none",
         "smooth_window": 1,
+        "smooth_sigma": 1.0,
         "value_scaling": "none",
         "rescale_min": 0.0,
         "rescale_max": 1.0,
@@ -1295,6 +1389,8 @@ def render(_navigate: Callable[[str], None]) -> None:
         )
 
     def set_convert_enabled() -> None:
+        if workspace.is_deleted:
+            return
         if conversion_running:
             if active_cancel is not None and not active_cancel.is_set():
                 convert_button.enable()
@@ -1356,7 +1452,7 @@ def render(_navigate: Callable[[str], None]) -> None:
         ui.element("div")
         .classes("dn-workspace dn-data-manager-workspace")
         .mark("data-manager-workspace")
-    ):
+    ) as workspace:
         with ui.column().classes("dn-control-stack"):
             with panel(extra_classes="dn-control-card"):
                 panel_title("Controls")
@@ -1364,6 +1460,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                     source_controls.clear()
 
                     async def refresh_active_source_views() -> None:
+                        if workspace.is_deleted:
+                            return
                         current = active_source()
                         if current is not None and current.source_id != displayed_source_id:
                             save_source_configuration()
@@ -1371,7 +1469,11 @@ def render(_navigate: Callable[[str], None]) -> None:
                         else:
                             save_source_configuration()
                         await render_source_details.refresh()
+                        if workspace.is_deleted:
+                            return
                         await render_conversion_settings.refresh()
+                        if workspace.is_deleted:
+                            return
                         save_source_configuration()
                         if transform_controls is not None:
                             transform_controls.refresh()
@@ -1384,6 +1486,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                         source_id: str,
                         metadata: Mapping[str, Any] | None = None,
                     ) -> bool:
+                        if workspace.is_deleted:
+                            return False
                         if conversion_running:
                             notify(
                                 "Wait for the current conversion to finish before changing "
@@ -1433,10 +1537,16 @@ def render(_navigate: Callable[[str], None]) -> None:
                         convert_button.disable()
                         try:
                             candidate_track = None
+                            # I/O can finish after Reset or navigation removes
+                            # the page. Discard those results before using UI.
                             if candidate.source_layout == "geo_repliseq":
                                 candidate_track = await run.io_bound(inspect_repliseq, candidate)
+                                if workspace.is_deleted:
+                                    return False
                             if candidate.source_format in {"bigwig", "bedgraph"}:
                                 candidate_track = await run.io_bound(inspect_track, candidate)
+                                if workspace.is_deleted:
+                                    return False
                                 if candidate_track is None:
                                     raise RuntimeError(
                                         "Track inspection stopped before returning chromosome data."
@@ -1446,8 +1556,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 candidate_selection = _REPLISEQ_TIMING
                             _selected_data(candidate, candidate_selection)
                         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                            notify(str(exc), type="negative")
-                            set_convert_enabled()
+                            if not workspace.is_deleted:
+                                notify(str(exc), type="negative")
+                                set_convert_enabled()
                             return False
 
                         if (
@@ -1512,6 +1623,8 @@ def render(_navigate: Callable[[str], None]) -> None:
 
                     async def uploaded(event: Any) -> bool:
                         nonlocal upload_inspection_running
+                        if workspace.is_deleted:
+                            return False
                         if conversion_running:
                             notify("A conversion is already running.", type="warning")
                             return False
@@ -1528,7 +1641,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 source_id=f"upload:{candidate.name}",
                             )
                         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                            notify(str(exc), type="negative")
+                            if not workspace.is_deleted:
+                                notify(str(exc), type="negative")
                             return False
                         finally:
                             upload_inspection_running = False
@@ -1716,6 +1830,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                         first_row: bool = row_index == 0,
                                         remove: Any = remove_button,
                                     ) -> None:
+                                        if workspace.is_deleted or action.is_deleted:
+                                            return
                                         if conversion_running:
                                             notify(
                                                 "A conversion is already running.",
@@ -1747,6 +1863,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                                 fetch_remote_source,
                                                 url,
                                             )
+                                            if workspace.is_deleted or action.is_deleted:
+                                                return
                                             if remote is None:
                                                 raise RuntimeError(
                                                     "The link stopped loading before returning data."
@@ -1758,6 +1876,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                                 content_type=remote.content_type or "",
                                                 expected_form="auto",
                                             )
+                                            if workspace.is_deleted or action.is_deleted:
+                                                return
                                             if candidate is None:
                                                 raise RuntimeError(
                                                     "Link inspection stopped before returning data."
@@ -1776,7 +1896,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                                     "last_modified": remote.last_modified,
                                                 },
                                             )
-                                            if adopted:
+                                            if adopted and not workspace.is_deleted and not action.is_deleted:
                                                 row.source_id = source_id
                                                 action.set_text("✓")
                                                 action.props(
@@ -1793,7 +1913,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                             TypeError,
                                             ValueError,
                                         ) as exc:
-                                            notify(str(exc), type="negative")
+                                            if not workspace.is_deleted:
+                                                notify(str(exc), type="negative")
                                         finally:
                                             remote_inspections.discard(row.row_id)
                                             if not progress.is_deleted:
@@ -2421,6 +2542,20 @@ def render(_navigate: Callable[[str], None]) -> None:
                                         .classes("dn-field")
                                         .mark("data-manager-smooth-window")
                                     )
+                                    field_hint(controls["smooth_window"], "Moving-average width in output bins.")
+                                    controls["smooth_sigma"] = (
+                                        ui.number(
+                                            label="Sigma (bins)",
+                                            value=settings["smooth_sigma"],
+                                            min=0.01,
+                                            max=10000,
+                                            step=0.1,
+                                        )
+                                        .props("dense")
+                                        .classes("dn-field")
+                                        .mark("data-manager-smooth-sigma")
+                                    )
+                                    field_hint(controls["smooth_sigma"], "Gaussian width in output bins.")
 
                                 with (
                                     ui.element("div")
@@ -2496,6 +2631,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 settings["smooth_window"] = 3
                                 controls["smooth_window"].value = 3
                             controls["smooth_window"].set_visibility(smoothing_enabled)
+                            controls["smooth_sigma"].set_visibility(settings["smoothing_mode"] == "gaussian")
                             multiplier_fields.set_visibility(
                                 settings["value_scaling"] == "multiplier"
                             )
@@ -2517,6 +2653,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     controls["smooth_window"].update()
                                     store_control("smooth_window")
                                 controls["smooth_window"].set_visibility(enabled)
+                                controls["smooth_sigma"].set_visibility(
+                                    controls["smoothing_mode"].value == "gaussian"
+                                )
 
                             def value_scaling_changed() -> None:
                                 store_control("value_scaling")
@@ -2530,6 +2669,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                             controls["value_scaling"].on_value_change(value_scaling_changed)
                             for name in (
                                 "smooth_window",
+                                "smooth_sigma",
                                 "scale",
                                 "rescale_min",
                                 "rescale_max",
@@ -2968,7 +3108,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                         selected = selected_generated_result()
                         if selected is None or selected.preview is None:
                             return
-                        plot_type = "Histogram" if plot_settings.view.value == "Histogram" else "Line"
+                        requested_view = str(plot_settings.view.value or "Default")
+                        plot_type = requested_view if requested_view in {"Histogram", "Heatmap"} else "Line"
                         if not plotting_settings_ready(plot_settings, plot_type=plot_type):
                             return
                         try:
@@ -2976,15 +3117,20 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 selected.preview, plot_settings,
                                 automatic_y_limits=y_limits_automatic,
                             )
-                            if plot_type == "Line":
-                                options["series"][0]["data"] = _converted_preview_data(selected, log_x=bool(plot_settings.log_x.value))
+                            if plot_type in {"Line", "Heatmap"}:
+                                options["series"][0]["data"] = (
+                                    _converted_preview_data(selected, log_x=bool(plot_settings.log_x.value))
+                                    if plot_type == "Line" else _converted_heatmap_preview_data(
+                                        selected, plot_settings, options, automatic_y_limits=y_limits_automatic,
+                                    )
+                                )
                                 if plot_settings.show_filter.value and filter_applied():
                                     name = str(plot_settings.filter_name.value or "").strip() or "Mask"
                                     if name == options["series"][0]["name"]:
                                         name += " (mask)"
                                     options["series"].append({
                                         "name": name, "type": "line", "data": [], "silent": True,
-                                        "showSymbol": False, "tooltip": {"show": False},
+                                        "showSymbol": False, "tooltip": {"show": False}, "z": 3,
                                         "itemStyle": {"color": "#b5b5b5"}, "lineStyle": {"opacity": 0},
                                         "markArea": {
                                             "silent": True, "label": {"show": False},
@@ -3022,8 +3168,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                     def sync_plot_visibility() -> None:
                         sync_preview_settings_visibility(
                             plot_settings,
-                            plot_type="Histogram" if plot_settings.view.value == "Histogram" else "Line",
+                            plot_type=(str(plot_settings.view.value) if plot_settings.view.value in {"Histogram", "Heatmap"} else "Line"),
                             filter_available=filter_applied(),
+                            allow_heatmap=True,
                         )
 
                     def preview_view_changed() -> None:
@@ -3034,12 +3181,15 @@ def render(_navigate: Callable[[str], None]) -> None:
                             if selected is not None and selected.preview is not None else "Value"
                         )
                         histogram = plot_settings.view.value == "Histogram"
+                        heatmap = plot_settings.view.value == "Heatmap"
                         updating_plot_settings = True
                         try:
                             plot_settings.x_axis_label.set_value(value_label if histogram else "Position (kb)")
                             plot_settings.y_axis_label.set_value(
-                                "Density" if histogram and plot_settings.density.value else "Count" if histogram else value_label
+                                "" if heatmap else "Density" if histogram and plot_settings.density.value else "Count" if histogram else value_label
                             )
+                            if heatmap:
+                                plot_settings.z_axis_label.set_value(value_label)
                             plot_settings._automatic_axes.add("x")
                         finally:
                             updating_plot_settings = False
@@ -3661,6 +3811,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                     "Smoothing window",
                     minimum=1,
                 ) if configuration["smoothing_mode"] == "moving_average" else 1,
+                smooth_sigma=(
+                    _number(controls["smooth_sigma"], "Gaussian sigma")
+                    if configuration["smoothing_mode"] == "gaussian" else None
+                ),
                 scaling_mode=value_scaling,
                 normalize="none",
                 rescale_min=(

@@ -1,6 +1,22 @@
 Release Notes
 =============
 
+0.1.4
+-----
+
+* Accelerated adaptive fitting of spatial initiation rates from replication
+  timing and spatial fork speed by reusing calculations across iterations.
+* Reduced memory use when fitting fork speed from time-dependent initiation
+  rates and simplified memory warnings.
+* Added Gaussian smoothing in Data Manager and corrected smoothing across
+  gaps between peaks when missing values are filled with zero.
+* Added heatmap views for one-dimensional profiles, custom heatmap colours
+  and a screen colour picker in supported browsers.
+* Corrected heatmap SVG exports after axis changes and made standard
+  deviation bands editable as filled regions.
+* Preserved Whole region and Periodic settings independently in Mapping
+  and Simulation when changing inputs.
+
 0.1.3
 -----
 

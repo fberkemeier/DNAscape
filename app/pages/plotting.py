@@ -45,6 +45,7 @@ from app.preview_plotting import (
     bind_preview_settings_updates,
     build_preview_plot_options,
     compact_color_input,
+    heatmap_palette_from_controls,
     histogram_x_limits_from_controls,
     plotting_settings_ready,
     preview_settings_controls,
@@ -160,9 +161,14 @@ _SEPARATE_SETTING_VALUE_FIELDS = (
     "title",
     "x_axis_label",
     "y_axis_label",
+    "z_axis_label",
     "primary_color",
     "secondary_color",
     "heatmap_palette",
+    "heatmap_midpoint",
+    "heatmap_low_color",
+    "heatmap_middle_color",
+    "heatmap_high_color",
     "log_x",
     "invert_x",
     "log_z",
@@ -544,6 +550,8 @@ def _plot_groups(
 def _axis_labels(form: str, view: str, density: bool) -> tuple[str, str]:
     if form in {"t", "xt"}:
         return "Position (kb)", "Time (min)"
+    if view == "Heatmap":
+        return "Position (kb)", ""
     if view == "Boxplot":
         return "", "Value"
     if view == "Histogram":
@@ -682,6 +690,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 event,
                                 expected_form="auto",
                             )
+                            # A reset or discarded page invalidates its pending
+                            # source before controls and cached state are edited.
+                            if getattr(getattr(event, "sender", None), "is_deleted", False):
+                                return False
                             replaced_index = next(
                                 (
                                     index
@@ -726,7 +738,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                             # therefore leaves the previous file fully usable.
                             _materialize_source(candidate, missing_policy="ignore")
                         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-                            notify(str(exc), type="negative")
+                            if not getattr(getattr(event, "sender", None), "is_deleted", False):
+                                notify(str(exc), type="negative")
                             return False
 
                         if replaced_index is None:
@@ -1431,6 +1444,8 @@ def render(_navigate: Callable[[str], None]) -> None:
             return "Heatmap"
         active_controls = plot_settings if controls is None else controls
         view = str(active_controls.view.value or "Default")
+        if view == "Heatmap" and form == "x":
+            return "Heatmap"
         if view == "Histogram":
             return "Histogram"
         if view == "Boxplot":
@@ -1507,8 +1522,9 @@ def render(_navigate: Callable[[str], None]) -> None:
             multiple_curves=multiple and not separate,
             allow_histogram=form not in {'t', 'xt'},
             allow_boxplot=form not in {'t', 'xt'},
+            allow_heatmap=form == 'x',
         )
-        dual_available = len(forms) == 2 and not separate and len(unique_forms) == 1 and form == 'x'
+        dual_available = len(forms) == 2 and not separate and len(unique_forms) == 1 and form == 'x' and plot_type != "Heatmap"
         plot_settings.dual_y_axes.visible = dual_available
         dual_active = dual_available and bool(plot_settings.dual_y_axes.value)
         plot_settings.secondary_y_limit_editor.visible = dual_active
@@ -1551,6 +1567,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                 )
             plot_settings.x_axis_label.value = x_label
             plot_settings.secondary_x_axis_label.set_value(x_label)
+            if plot_type == "Heatmap" and form == "x" and multiple and not separate:
+                y_label = "Dataset"
             plot_settings.y_axis_label.value = y_label
             plot_settings.x_axis_label.update()
             plot_settings.y_axis_label.update()
@@ -1618,6 +1636,7 @@ def render(_navigate: Callable[[str], None]) -> None:
             active_controls is plot_settings and plot_settings.dual_y_axes.value
             and str(presentation.value or "Combined") == "Combined"
             and len(group) == 2 and _combined_series_compatible(group)
+            and group_plot_type(group, active_controls) != "Heatmap"
         )
 
     def current_secondary_y_limits() -> tuple[float, float] | None:
@@ -1679,6 +1698,13 @@ def render(_navigate: Callable[[str], None]) -> None:
     def latest_plot_types() -> tuple[str, ...]:
         return tuple(group_plot_type(group) for group in latest_groups())
 
+    def heatmap_y_axis(group: Sequence[_PlotSeries], controls: Any) -> np.ndarray:
+        if group[0].form == "x":
+            if len(group) > 1:
+                return np.arange(1, len(group) + 1, dtype=float)
+            return np.array([1., 10.] if controls.log_y.value else [0., 1.])
+        return np.unique(np.concatenate([profile_heatmap_data(vars(item))[2] for item in group]))
+
     def populate_automatic_y_limits() -> None:
         nonlocal updating_y_limits, y_limits_automatic
         y_limits_automatic = True
@@ -1720,7 +1746,7 @@ def render(_navigate: Callable[[str], None]) -> None:
             ),
             histogram_boundary=str(plot_settings.histogram_boundary.value or "left"),
             y_axis=(
-                np.unique(np.concatenate([profile_heatmap_data(vars(item))[2] for item in latest_series]))
+                heatmap_y_axis(latest_series, plot_settings)
                 if plot_type == "Heatmap"
                 else None
             ),
@@ -1763,9 +1789,11 @@ def render(_navigate: Callable[[str], None]) -> None:
         x_axis: Any = None
         y_axis: Any = None
         lines: tuple[PreviewLine, ...] = ()
-        if plot_type == "Heatmap":
+        spatial_heatmap = plot_type == "Heatmap" and first.form == "x"
+        if plot_type == "Heatmap" and not spatial_heatmap:
             values, x_axis, y_axis = profile_heatmap_data(vars(first))
-        elif plot_type in {"Line", "Histogram", "Boxplot"}:
+        elif plot_type in {"Line", "Histogram", "Boxplot"} or spatial_heatmap:
+            x_axis = np.arange(profile.size, dtype=float) if spatial_heatmap else None
             individual_styles = use_curve_styles and len(group) > 1
             lines = tuple(
                 PreviewLine(
@@ -1803,7 +1831,7 @@ def render(_navigate: Callable[[str], None]) -> None:
             x_label=x_label,
             y_label=y_label,
             color=str(active_controls.primary_color.value or _LINE_COLOURS[0]),
-            palette=str(active_controls.heatmap_palette.value or "viridis"),
+            palette=heatmap_palette_from_controls(active_controls),
             histogram_bins=_integer_value(
                 active_controls.histogram_bins,
                 "Histogram bins",
@@ -1843,7 +1871,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                 float(active_controls.aspect_ratio.value)
                 if active_controls.aspect_ratio.value is not None else None
             ),
-            series_label=first.name,
+            series_label="Value" if spatial_heatmap and len(group) > 1 else first.name,
             values=values,
             x_axis=x_axis,
             y_axis=y_axis,
@@ -1884,6 +1912,7 @@ def render(_navigate: Callable[[str], None]) -> None:
             multiple_curves=False,
             allow_histogram=first.form not in {'t', 'xt'},
             allow_boxplot=first.form not in {'t', 'xt'},
+            allow_heatmap=first.form == 'x',
         )
         if reset_axes:
             x_label, y_label = _axis_labels(
@@ -1919,7 +1948,6 @@ def render(_navigate: Callable[[str], None]) -> None:
             allow_empty_y_limits=True,
         ):
             return
-        first = context.group[0]
         limits = automatic_y_limits(
             [item.values for item in context.group],
             plot_type=plot_type,
@@ -1939,7 +1967,7 @@ def render(_navigate: Callable[[str], None]) -> None:
             ),
             histogram_boundary=str(controls.histogram_boundary.value or "left"),
             y_axis=(
-                profile_heatmap_data(vars(first))[2]
+                heatmap_y_axis(context.group, controls)
                 if plot_type == "Heatmap"
                 else None
             ),
@@ -2054,6 +2082,9 @@ def render(_navigate: Callable[[str], None]) -> None:
         holder["context"] = context
         controls.line_type.set_value(curve_styles.get(first.series_id, _CurveStyle(_LINE_COLOURS[0])).line_type or str(plot_settings.line_type.value or "solid"))
         if saved_settings is not None:
+            # Populate the profile's available views before restoring a saved
+            # Heatmap value; the generic factory starts with line views only.
+            sync_separate_controls(context)
             restore_separate_plot_settings(controls, saved_settings)
 
         def range_changed() -> None:

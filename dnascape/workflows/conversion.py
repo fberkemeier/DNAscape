@@ -208,6 +208,8 @@ class DataConversionRequest:
     s_phase_duration_min: float = 600.0
     data_filter: DataFilterSettings = field(default_factory=DataFilterSettings)
     transform_formula: str | None = None
+    # A sigma selects Gaussian smoothing; otherwise use the moving-average window.
+    smooth_sigma: float | None = None
     _prepared_data: PreparedData | None = field(default=None, repr=False, compare=False)
 
 
@@ -577,9 +579,11 @@ def _polishing_active(
     scale: float,
     offset: float,
     rescale_invert: bool = False,
+    smooth_sigma: float | None = None,
 ) -> bool:
     return (
-        smooth_window != 1
+        smooth_sigma is not None
+        or smooth_window != 1
         or scaling_mode != "none"
         or threshold_enabled
         or signal_transform != "keep"
@@ -641,6 +645,9 @@ def _normalized_request(request: DataConversionRequest) -> DataConversionRequest
     smooth_window = _integer(request.smooth_window, "Smoothing window", minimum=1)
     if smooth_window > _MAX_SMOOTH_WINDOW:
         raise ValueError(f"Smoothing window cannot exceed {_MAX_SMOOTH_WINDOW:,} bins.")
+    smooth_sigma = _optional_finite_number(request.smooth_sigma, "Gaussian sigma")
+    if smooth_sigma is not None and not 0 < smooth_sigma <= 10000:
+        raise ValueError("Gaussian sigma must be positive and no greater than 10,000 bins.")
     threshold_enabled = _boolean(request.threshold_enabled, "Threshold filtering")
     if threshold_enabled:
         threshold_min = _optional_finite_number(request.threshold_min, "Lower threshold")
@@ -727,6 +734,7 @@ def _normalized_request(request: DataConversionRequest) -> DataConversionRequest
         raise ValueError("BigWig and bedGraph uploads must use track conversion.")
     if input_form in {"scalar", "table"} and _polishing_active(
         smooth_window=smooth_window,
+        smooth_sigma=smooth_sigma,
         scaling_mode=scaling_mode,
         threshold_enabled=threshold_enabled,
         signal_transform=signal_transform,
@@ -773,6 +781,7 @@ def _normalized_request(request: DataConversionRequest) -> DataConversionRequest
         fill_value=fill_value,
         interpolation=interpolation,
         smooth_window=smooth_window,
+        smooth_sigma=smooth_sigma,
         scaling_mode=scaling_mode,
         normalize="none",
         rescale_min=rescale_min,
@@ -1417,11 +1426,19 @@ def _polish_series(series: pd.Series, request: DataConversionRequest) -> pd.Seri
     if policy == "error":
         _fill_missing(series, policy)
 
-    # Rolling means ignore missing neighbours, but an explicitly missing sample
+    # Smoothing ignores missing neighbours, but an explicitly missing sample
     # must remain missing unless the caller selected interpolation/filling. This
     # also ensures threshold filtering never shifts or silently restores a bin.
     missing = series.isna()
-    if request.smooth_window > 1:
+    if request.smooth_sigma is not None:
+        from dnascape.workflows.analysis import SmoothingSettings, smooth_profile
+
+        series = pd.Series(
+            smooth_profile(series.to_numpy(), SmoothingSettings("gaussian", sigma=request.smooth_sigma)),
+            index=series.index,
+            dtype=float,
+        )
+    elif request.smooth_window > 1:
         smoothed = series.rolling(
             window=request.smooth_window,
             center=True,
@@ -1485,6 +1502,7 @@ def _postprocess_profile_values(
     _check_cancelled(cancel)
     if request.missing_policy in {"ignore", "interpolate"} and not _polishing_active(
         smooth_window=request.smooth_window,
+        smooth_sigma=request.smooth_sigma,
         scaling_mode=str(request.scaling_mode),
         threshold_enabled=request.threshold_enabled,
         signal_transform=request.signal_transform,
@@ -1541,6 +1559,16 @@ def _postprocess_track_table(
         series = series.ffill()
     elif request.interpolation == "bfill":
         series = series.bfill()
+    # Uncalled BED positions are the selected zero background, rather than
+    # unknown measurements. Include them in smoothing so widening a
+    # peak also smooths its edges; filling afterwards leaves isolated spikes.
+    # Keep continuous-track gaps and threshold-excluded samples unchanged.
+    if (
+        (request.smooth_window > 1 or request.smooth_sigma is not None)
+        and request.track_missing == "zero"
+        and request.inspection.track_kind in {"peaks", "intervals"}
+    ):
+        series = series.fillna(0.0)
     _check_cancelled(cancel)
     result[request.value_name] = _polish_series(series, request)
     _check_cancelled(cancel)
@@ -1562,9 +1590,13 @@ def _provenance_metadata(request: DataConversionRequest) -> tuple[tuple[str, str
 def _polishing_metadata(request: DataConversionRequest) -> tuple[tuple[str, str], ...]:
     metadata: list[tuple[str, str]] = [
         ("smooth_window", str(request.smooth_window)),
+        ("smoothing_method", "gaussian" if request.smooth_sigma is not None else
+         "moving_average" if request.smooth_window > 1 else "none"),
         ("value_scaling", str(request.scaling_mode)),
         ("threshold_enabled", str(request.threshold_enabled).lower()),
     ]
+    if request.smooth_sigma is not None:
+        metadata.append(("smooth_sigma", str(request.smooth_sigma)))
     if request.scaling_mode == "multiplier":
         metadata.append(("scale_multiplier", str(request.scale)))
     if request.rescale_invert:

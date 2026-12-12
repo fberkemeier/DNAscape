@@ -140,7 +140,16 @@ class DataFilterControls:
     def _number(self, name, label, value, **kwargs):
         return self._mark(name, ui.number(label=label, value=value, **kwargs).props("dense").classes("dn-field"))
 
+    def _active(self) -> bool:
+        """An inspection may finish after navigation or Reset deletes this section."""
+        return not self.section.is_deleted
+
+    def _accepts_upload(self, event) -> bool:
+        return self._active() and not event.sender.is_deleted
+
     def _sync(self) -> None:
+        if not self._active():
+            return
         selection, action = self.controls["selection"].value, self.controls["action"].value
         if 'relative_to' in self.controls:
             self.controls['relative_to'].set_visibility(selection not in {'profile', 'ranges', 'all'})
@@ -156,6 +165,8 @@ class DataFilterControls:
         self._sync_modulation()
 
     def _sync_modulation(self) -> None:
+        if not self._active():
+            return
         self._modulation_group.set_visibility(self.controls["action"].value == "modulate")
         upload = self.modulation_upload
         self.controls["modulation_column"].set_visibility(bool(upload and len(upload.numeric_columns) > 1))
@@ -177,12 +188,16 @@ class DataFilterControls:
     def _set_loading(self, change: int):
         self._loading_count += change
         self.loading = self._loading_count > 0
-        self._on_loading_change()
+        # Always release the bookkeeping, but never refresh a discarded page.
+        if self._active():
+            self._on_loading_change()
 
     async def receive_mask(self, files):
         """Open an internal mask through the same inspector as a manual upload."""
         from nicegui.elements.expansion import Expansion
 
+        if not self._active():
+            raise ValueError("Region transform controls are no longer available. Reopen the page and try again.")
         if self.loading or not self.controls["selection"].enabled:
             raise ValueError("Wait for the current operation to finish before adding a mask.")
         if len(files) != 1:
@@ -195,9 +210,13 @@ class DataFilterControls:
         await append_raw_uploads(lambda: self.controls["uploader"], files)
 
     async def _uploaded(self, event):
+        if not self._accepts_upload(event):
+            return False
         self._set_loading(1)
         try:
             candidate = await inspect_upload_event(event, expected_form="regions")
+            if not self._accepts_upload(event):
+                return False
             detected = detect_filter_profile(candidate, units=self.controls["profile_units"].value)
             self.upload = candidate
             self.profile = detected
@@ -209,15 +228,20 @@ class DataFilterControls:
             self._sync()
             return True
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            notify(str(exc), type="negative")
+            if self._accepts_upload(event):
+                notify(str(exc), type="negative")
             return False
         finally:
             self._set_loading(-1)
 
     async def _modulation_uploaded(self, event):
+        if not self._accepts_upload(event):
+            return False
         self._set_loading(1)
         try:
             candidate = await inspect_upload_event(event)
+            if not self._accepts_upload(event):
+                return False
             if candidate.source_format not in {"csv", "tsv", "txt", "npz"}:
                 raise ValueError("Prepare the modulation data as a numeric profile before uploading it here.")
             self.modulation_upload = candidate
@@ -230,7 +254,8 @@ class DataFilterControls:
             self._sync_modulation()
             return True
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            notify(str(exc), type="negative")
+            if self._accepts_upload(event):
+                notify(str(exc), type="negative")
             return False
         finally:
             self._set_loading(-1)
@@ -245,6 +270,8 @@ class DataFilterControls:
         self._sync()
 
     def set_locked(self, locked: bool):
+        if not self._active():
+            return
         if locked:
             self._locked_states = {name: control.enabled for name, control in self.controls.items()}
         for name, control in self.controls.items():

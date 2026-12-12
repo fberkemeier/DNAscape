@@ -224,7 +224,10 @@ padding of shorter columns in wide chromosome tables is removed. Existing files
 with missing bins must be filled or regenerated before mapping.
 The SNS-seq K562 BED example selects its declared enrichment-ratio column and
 prepares Initiation rate with 1 kb bins, maximum peak aggregation, zero background,
-and no interpolation or smoothing. IGV display scores and coordinates are
+and no interpolation or smoothing by default. Moving-average and Gaussian
+smoothing include the zero background between peaks. Their window and sigma are
+measured in output bins (e.g. a 51-bin window at 1 kb spans 51 kb). Gaussian
+smoothing uses the same reflected edges and missing-value handling as Analysis. IGV display scores and coordinates are
 excluded from the signal picker. Peak previews retain local maxima and background
 at their original positions within the configured preview point limit. Aggregation choices
 distinguish scored BED peaks, unit-valued BED3 calls, and continuous bedGraph or

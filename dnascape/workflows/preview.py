@@ -816,8 +816,28 @@ def limit_curve_hover(
     return options
 
 
-def _palette_rgb(palette: str) -> np.ndarray:
-    colours = PALETTES.get(palette, PALETTES["viridis"])
+def heatmap_palette_colours(palette: str | Sequence[str]) -> list[str]:
+    """Resolve a named scale or two/three equally spaced custom RGB stops."""
+
+    if isinstance(palette, str):
+        return list(PALETTES.get(palette, PALETTES["viridis"]))
+    if not isinstance(palette, Sequence) or len(palette) not in (2, 3):
+        raise ValueError("A custom heatmap palette needs two or three colours.")
+    colours = []
+    for colour in palette:
+        if (
+            not isinstance(colour, str)
+            or len(colour) != 7
+            or colour[0] != "#"
+            or any(channel not in "0123456789abcdefABCDEF" for channel in colour[1:])
+        ):
+            raise ValueError("Custom heatmap colours must use #RRGGBB format.")
+        colours.append(colour.lower())
+    return colours
+
+
+def _palette_rgb(palette: str | Sequence[str]) -> np.ndarray:
+    colours = heatmap_palette_colours(palette)
     return np.asarray(
         [tuple(int(colour[index : index + 2], 16) for index in (1, 3, 5)) for colour in colours],
         dtype=float,
@@ -825,7 +845,7 @@ def _palette_rgb(palette: str) -> np.ndarray:
 
 
 def _heatmap_value_style(
-    *, palette: str, z_minimum: float, z_maximum: float, log_z: bool, invert_z: bool,
+    *, palette: str | Sequence[str], z_minimum: float, z_maximum: float, log_z: bool, invert_z: bool,
 ) -> str:
     """Colour a hover readout with the same clipped RGB mapping as the raster."""
 
@@ -858,7 +878,7 @@ def _heatmap_value_style(
 def _heatmap_data_uri(
     matrix: np.ndarray,
     *,
-    palette: str,
+    palette: str | Sequence[str],
     z_minimum: float,
     z_maximum: float,
     invert_y: bool,
@@ -1104,6 +1124,30 @@ def _line_points(x: Any, y: Any, *, limit: int | None = None, view: tuple[float,
     return DetailedPreviewData(points, lambda x_limits, _y_limits: {
         "data": _line_points(axis, values, limit=limit, view=x_limits, log_x=log_x),
     }, coverage={"x": buffered_preview_limits(view, (float(np.nanmin(axis)), float(np.nanmax(axis))), log=log_x)})
+
+
+def _band_region_renderer(*, polar: bool = False) -> str:
+    """Draw each continuous uncertainty interval as one editable vector shape.
+
+    Retain the sampled segment data used for zoom refinement, but join shared
+    edges before rendering so SVG exports contain regions instead of strips.
+    """
+    coordinate = "[value,x]" if polar else "[x,value]"
+    return (
+        "(params,api)=>{const i=params.dataIndexInside,n=params.dataInsideLength;"
+        "const joined=(a,b)=>api.value(3,a)===api.value(0,b)&&"
+        "api.value(4,a)===api.value(1,b)&&api.value(5,a)===api.value(2,b);"
+        "if(i>0&&joined(i-1,i))return null;"
+        f"const point=(x,value)=>api.coord({coordinate});"
+        "const lower=[point(api.value(0,i),api.value(1,i))],"
+        "upper=[point(api.value(0,i),api.value(2,i))];"
+        "for(let j=i;j<n;j++){"
+        "lower.push(point(api.value(3,j),api.value(4,j)));"
+        "upper.push(point(api.value(3,j),api.value(5,j)));"
+        "if(j+1===n||!joined(j,j+1))break;}"
+        "return {type:'polygon',name:'uncertainty-region',"
+        "shape:{points:lower.concat(upper.reverse())},style:{...api.style(),stroke:null}};}"
+    )
 
 
 def _band_segments(
@@ -1565,7 +1609,7 @@ def _build_preview_plot_options(
     x_label: str,
     y_label: str,
     color: str,
-    palette: str,
+    palette: str | Sequence[str],
     histogram_bins: int,
     density: bool,
     show_legend: bool,
@@ -1746,9 +1790,9 @@ def _build_preview_plot_options(
             "itemWidth": 12,
             "itemHeight": 156,
             "inRange": {
-                "color": list(reversed(PALETTES.get(palette, PALETTES["viridis"])))
+                "color": list(reversed(heatmap_palette_colours(palette)))
                 if invert_z
-                else PALETTES.get(palette, PALETTES["viridis"])
+                else heatmap_palette_colours(palette)
             },
             "textStyle": {
                 "color": "#746d68",
@@ -1777,10 +1821,15 @@ def _build_preview_plot_options(
             "const a = api.coord([api.value(0), api.value(1)]); "
             "const b = api.coord([api.value(2), api.value(3)]); "
             "const x = Math.min(a[0], b[0]); const y = Math.min(a[1], b[1]); "
-            "return {type: 'image', silent: true, style: {"
-            f"image: {image_literal}, "
-            "x: x, y: y, width: Math.abs(b[0] - a[0]), "
-            "height: Math.abs(b[1] - a[1]), imageSmoothing: false}}; }"
+            # SVG images preserve their intrinsic aspect ratio, unlike Canvas
+            # drawImage. Keep the image's native pixel rectangle and transform
+            # it to data coordinates so both renderers crop it identically.
+            "return {type: 'image', silent: true, x: x, y: y, "
+            f"scaleX: Math.abs(b[0] - a[0]) / {sampled.shape[1]}, "
+            f"scaleY: Math.abs(b[1] - a[1]) / {sampled.shape[0]}, style: {{"
+            f"image: {image_literal}, x: 0, y: 0, "
+            f"width: {sampled.shape[1]}, height: {sampled.shape[0]}, "
+            "imageSmoothing: false}}; }"
         )
         tooltip_render_item = (
             "(params, api) => { "
@@ -1828,15 +1877,25 @@ def _build_preview_plot_options(
                 f"const a = api.coord([{xmin!r}, {ymin!r}]), b = api.coord([{xmax!r}, {ymax!r}]); "
                 "const tile = {x: Math.min(a[0],b[0]), y: Math.min(a[1],b[1]), "
                 "width: Math.abs(b[0]-a[0]), height: Math.abs(b[1]-a[1])}; "
-                "const s = base.style, right = tile.x+tile.width, bottom = tile.y+tile.height; "
+                "const s = {x:base.x,y:base.y,width:base.style.width*base.scaleX,"
+                "height:base.style.height*base.scaleY}; "
+                "const right = tile.x+tile.width, bottom = tile.y+tile.height; "
                 "const pieces = ["
                 "{x:s.x,y:s.y,width:s.width,height:tile.y-s.y},"
                 "{x:s.x,y:bottom,width:s.width,height:s.y+s.height-bottom},"
                 "{x:s.x,y:tile.y,width:tile.x-s.x,height:tile.height},"
                 "{x:right,y:tile.y,width:s.x+s.width-right,height:tile.height}]; "
-                "return {type:'group',children:[...pieces.filter(r=>r.width>0&&r.height>0).map(r=>"
-                "({...base,clipPath:{type:'rect',shape:r}})),"
-                f"{{type:'image',silent:true,style:{{...tile,image:{json.dumps(image)},imageSmoothing:false}}}}]}}; }}"
+                # The mask rectangles use screen coordinates, while the image
+                # now has its own transform. Clip identity groups so that the
+                # mask is not stretched by the image transform as well.
+                "return {type:'group',x:0,y:0,scaleX:1,scaleY:1,"
+                "children:[...pieces.filter(r=>r.width>0&&r.height>0).map(r=>"
+                "({type:'group',x:0,y:0,scaleX:1,scaleY:1,"
+                "clipPath:{type:'rect',shape:r},children:[{...base,style:{...base.style}}]})),"
+                "{type:'image',silent:true,x:tile.x,y:tile.y,"
+                f"scaleX:tile.width/{crop.shape[1]},scaleY:tile.height/{crop.shape[0]},"
+                f"style:{{x:0,y:0,width:{crop.shape[1]},height:{crop.shape[0]},"
+                f"image:{json.dumps(image)},imageSmoothing:false}}}}]}}; }}"
             )
             detail_hover = _heatmap_tooltip_data(crop, x_limits=(xmin, xmax), y_limits=(ymin, ymax),
                                                log_z=log_z, x_coordinates=crop_x, y_coordinates=crop_y)
@@ -2373,14 +2432,7 @@ def _build_preview_plot_options(
     line_options: list[dict[str, Any]] = []
     all_x_values: list[np.ndarray] = []
     all_y_values: list[np.ndarray] = []
-    band_render_item = (
-        "(params, api) => { const points = ["
-        "api.coord([api.value(0), api.value(1)]), "
-        "api.coord([api.value(3), api.value(4)]), "
-        "api.coord([api.value(3), api.value(5)]), "
-        "api.coord([api.value(0), api.value(2)])]; "
-        "return {type: 'polygon', shape: {points: points}, style: api.style()}; }"
-    )
+    band_render_item = _band_region_renderer()
     for band in bands:
         all_x_values.append(finite_values(band.x))
         all_y_values.extend((finite_values(band.lower), finite_values(band.upper)))
@@ -2392,6 +2444,7 @@ def _build_preview_plot_options(
                 "type": "custom",
                 "name": band.name,
                 "coordinateSystem": "cartesian2d",
+                "encode": {"x": [0, 3], "y": [1, 2, 4, 5]},
                 "silent": True,
                 "clip": True,
                 "z": 1,
@@ -2690,9 +2743,85 @@ def arrange_histogram_bins(options: dict[str, Any], dataset_count: int) -> None:
         )
 
 
+def _profile_heatmap_arguments(arguments: dict[str, Any]) -> list[str] | None:
+    """Present profiles as colour bands without creating a temporal dimension.
+
+    A single profile uses a broadcast view, so even a chromosome-sized signal
+    needs no dense matrix copy. Combined profiles retain their individual rows;
+    larger aligned matrices use temporary disk storage owned by the refiner.
+    """
+    if arguments.get("plot_type") != "Heatmap" or arguments.get("y_axis") is not None:
+        return None
+    lines = tuple(arguments.get("lines", ()))
+    if lines:
+        profiles = [(str(line.name), np.asarray(line.x, dtype=float).reshape(-1),
+                     np.asarray(line.y).reshape(-1)) for line in lines]
+    else:
+        values = np.asarray(arguments.get("values"))
+        if values.ndim != 1:
+            return None
+        axis = arguments.get("x_axis")
+        profiles = [(str(arguments.get("series_label") or arguments.get("title", "Values")),
+                     np.arange(values.size, dtype=float) if axis is None else np.asarray(axis, dtype=float).reshape(-1),
+                     values)]
+    for _name, axis, values in profiles:
+        if not values.size or axis.size != values.size or not np.isfinite(axis).all():
+            raise ValueError("Each profile requires finite X positions matching its values.")
+        if axis.size > 1 and np.any(np.diff(axis) <= 0):
+            raise ValueError("Profile heatmap X positions must be in increasing order.")
+    names = [name for name, _axis, _values in profiles]
+    if len(profiles) == 1:
+        _name, axis, values = profiles[0]
+        lower, upper = arguments.get("y_limits") or ((1., 10.) if arguments.get("log_y") else (0., 1.))
+        arguments.update(values=np.broadcast_to(values, (2, values.size)), x_axis=axis,
+                         y_axis=np.asarray([lower, upper], dtype=float))
+    else:
+        # Use the most detailed source axis, extending its endpoints if another
+        # source covers a wider region. Interpolation only changes the display.
+        axis = max((item[1] for item in profiles), key=lambda item: item.size)
+        lower = min(float(item[1][0]) for item in profiles)
+        upper = max(float(item[1][-1]) for item in profiles)
+        if lower < axis[0] or upper > axis[-1]:
+            axis = np.unique(np.r_[lower, axis, upper])
+        shape = (len(profiles), axis.size)
+        if math.prod(shape) * 8 > 32 * 1024**2:
+            from dnascape._kinetic_tiled import disk_array
+            matrix = disk_array(shape)
+        else:
+            matrix = np.empty(shape, dtype=float)
+        for row, (_name, source_x, values) in enumerate(profiles):
+            if np.array_equal(axis, source_x):
+                matrix[row] = values
+            else:
+                for start in range(0, axis.size, MAX_HEATMAP_WORK_CELLS):
+                    stop = min(axis.size, start + MAX_HEATMAP_WORK_CELLS)
+                    matrix[row, start:stop] = np.interp(
+                        axis[start:stop], source_x, values, left=np.nan, right=np.nan,
+                    )
+        arguments.update(values=matrix, x_axis=axis,
+                         y_axis=np.arange(1, len(profiles) + 1, dtype=float))
+    arguments["lines"] = ()
+    return names
+
+
 @wraps(_build_preview_plot_options)
 def build_preview_plot_options(**kwargs: Any) -> dict[str, Any]:
+    profile_names = _profile_heatmap_arguments(kwargs)
     options = _build_preview_plot_options(**kwargs)
+    if profile_names is not None:
+        options["dnascapeProfileHeatmap"] = True
+        options["dnascapeProfileHeatmapNames"] = profile_names
+        if len(profile_names) > 1:
+            # Dataset names identify rows while numeric limits remain editable.
+            labels = json.dumps(profile_names)
+            options["yAxis"]["axisLabel"][":formatter"] = (
+                "v => { const i=Math.round(v)-1; "
+                f"const names={labels}; "
+                "return Math.abs(v-i-1)<1e-7 && i>=0 && i<names.length ? names[i] : ''; }"
+            )
+            options["yAxis"]["minInterval"] = 1
+            options["yAxis"]["interval"] = 1 if len(profile_names) <= 12 else None
+
     if kwargs.get("plot_type") == "Histogram":
         if not kwargs.get("density"):
             # Rectangle hover supplies one count. The shared browser runtime

@@ -17,7 +17,7 @@ class StationaryHazard:
     backend = "stationary_travel_primitive"
 
     def __init__(self, speed, clock, resolution=1.0, periodic=False, radius=2000.0,
-                 *, cache_bytes=64 * 1024**2):
+                 *, cache_bytes=64 * 1024**2, receivers=None):
         self.speed = np.array(speed, dtype=float, copy=True)
         self.t = np.asarray(clock, dtype=float)
         self.dx = float(resolution)
@@ -50,6 +50,17 @@ class StationaryHazard:
         self.edges = np.arange(self.n + 1, dtype=float) * self.dx
         self.centers = (np.arange(self.n) + 0.5) * self.dx
         self.yc = self.y[:-1] + 0.5 * self.dx * self.slow
+        if receivers is None:
+            receivers = slice(0, self.n)
+        if not isinstance(receivers, slice) or receivers.step not in (None, 1):
+            raise ValueError("Receiver positions must be one contiguous slice.")
+        start, stop, _ = receivers.indices(self.n)
+        if stop <= start:
+            raise ValueError("Choose at least one receiver position.")
+        self.receivers = slice(start, stop)
+        self.receiver_count = stop - start
+        self.centers = self.centers[self.receivers]
+        self.yc = self.yc[self.receivers]
         self.recorded = False
         self._geometry = {}
         self._geometry_bytes = 0
@@ -109,7 +120,8 @@ class StationaryHazard:
 
     def forward(self, rate, record=False):
         from ._resources import ensure_capacity
-        ensure_capacity(len(self.t) * self.n * 64, "Evaluating replication timing")
+        ensure_capacity(len(self.t) * self.receiver_count * 64 + self.n * 128,
+                        "Evaluating replication timing")
         self.rate = np.array(rate, dtype=float, copy=True)
         if self.rate.shape != (self.n,) or np.any(~np.isfinite(self.rate)) or np.any(self.rate < 0):
             raise ValueError("Stationary initiation must be a non-negative spatial vector.")
@@ -118,7 +130,7 @@ class StationaryHazard:
             0.0, np.cumsum(self.rate * (self.y[:-1] * self.dx + 0.5 * self.slow * self.dx**2))
         ]
         self.center_prefix = self._prefix(self.centers)
-        hazard = np.zeros((len(self.t), self.n))
+        hazard = np.zeros((len(self.t), self.receiver_count))
         for k, time in enumerate(self.t[1:], 1):
             check_cancelled()
             hazard[k] = np.maximum(self._slice(time)[0], 0.0)
@@ -130,7 +142,7 @@ class StationaryHazard:
         if not self.recorded:
             raise RuntimeError("Record a prediction before differentiating it.")
         gradient = np.asarray(gradient)
-        if gradient.shape != (len(self.t), self.n):
+        if gradient.shape != (len(self.t), self.receiver_count):
             raise ValueError("Hazard gradient must match (time, position).")
         gm = np.zeros(self.n + 1)
         gq = np.zeros(self.n + 1)
@@ -160,8 +172,8 @@ class StationaryHazard:
                     (0.5 * turns * (turns - 1) * self.mass[-1] + turns * mass) * moment_gradient
                 )
 
-        center_mass = np.zeros(self.n)
-        center_moment = np.zeros(self.n)
+        center_mass = np.zeros(self.receiver_count)
+        center_moment = np.zeros(self.receiver_count)
         for k, time in enumerate(self.t[1:], 1):
             check_cancelled()
             hazard, left, right = self._slice(time)
@@ -171,7 +183,7 @@ class StationaryHazard:
             center_mass -= 2 * g * self.yc
             center_moment += 2 * g
             if with_speed:
-                receiver += g * (left[0] + right[0] - 2 * self.center_prefix[0])
+                receiver[self.receivers] += g * (left[0] + right[0] - 2 * self.center_prefix[0])
         accumulate(center_mass, center_moment, self.center_prefix[2])
         qm = np.cumsum(gq[:0:-1])[::-1]
         gi += self.dx * np.cumsum(gm[:0:-1])[::-1]
@@ -182,3 +194,11 @@ class StationaryHazard:
             gw += self.dx * np.cumsum(gy[:0:-1])[::-1]
             return gi, -gw / self.speed**2
         return gi, None
+
+    def release_working(self):
+        """Keep fixed travel geometry, releasing rate-dependent work and tapes."""
+        self.recorded = False
+        for name in ("rate", "mass", "moment", "center_prefix"):
+            self.__dict__.pop(name, None)
+        self._geometry.clear()
+        self._geometry_bytes = 0

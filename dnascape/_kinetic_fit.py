@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from copy import copy
 from dataclasses import dataclass
+from functools import wraps
 
 import numpy as np
 from scipy.special import gamma
@@ -392,6 +393,20 @@ def _lbfgs_direction(gradient, history):
     return -direction
 
 
+
+def _release_transport_on_exit(function):
+    @wraps(function)
+    def run(*args, **kwargs):
+        # Imported at invocation so app startup keeps its lazy fit imports.
+        from ._kinetic_transport_bounded import transport_lifetime
+
+        with transport_lifetime():
+            return function(*args, **kwargs)
+
+    return run
+
+
+@_release_transport_on_exit
 def fit_kinetic(
     observed,
     supplied,
@@ -847,6 +862,11 @@ def fit_kinetic(
         bounded = None
         status = memory_status()
         dense_bytes = (1 if compact else n) * len(clock) * 192
+        if (target == "fork_speed" and form == "xt" and supplied_array.ndim == 2
+                and supplied_array.shape[0] == 1 and supplied_array.shape[1] > 1):
+            # Speed basis/shape fields coexist with the labelled transport
+            # adjoint. Include them before selecting the resident XT route.
+            dense_bytes = max(dense_bytes, n * len(clock) * 320)
         constant_supplied = bool(np.all(supplied_array == supplied_array.reshape(-1)[0]))
         if target == "initiation_rate" and form == "xt" and constant_supplied and len(clock) > 1:
             from scipy.fft import next_fast_len
@@ -879,6 +899,12 @@ def fit_kinetic(
                 rate = _supplied_on_clock(supplied, clock, native_clock, n, dt,
                                           supplied_name)
                 bounded = StationaryConvolutionTiming(*args, rate=rate)
+            elif (target == "fork_speed" and form in {"x", "xt"}
+                  and supplied_array.ndim == 2 and supplied_array.shape[0] == 1
+                  and supplied_array.shape[1] > 1
+                  and fit_projection is None and not has_fit_constraint(target)):
+                from ._kinetic_transport_bounded import DiskTransportTiming
+                bounded = DiskTransportTiming(*args, supplied=supplied, native_clock=native_clock, dt=dt)
             elif (target == "initiation_rate" and form in {"t", "xt"}
                   and constant_supplied and fit_projection is None
                   and not has_fit_constraint(target)
@@ -896,6 +922,19 @@ def fit_kinetic(
             dense_limit = min(dense_limit, working_bytes(128 * 1024**2) // 192)
         elif status is not None:
             dense_limit = min(dense_limit, int(status.available * .8) // 192)
+        if (static_primitive and target == "initiation_rate" and form == "x"
+                and observation == "timing" and not constant_supplied
+                and fit_projection is None and not has_fit_constraint(target)
+                and (memory_bounded or n * len(clock) > dense_limit)):
+            from ._kinetic_static_fit import StaticInitiationTiming
+
+            tiled = StaticInitiationTiming(
+                model, supplied, native_clock, dt, dx, perQ, radius,
+                observation, raw_observed, valid_observed, mean_fraction, offset, scale_loss,
+                static_primitive, stationary_source, backend,
+            )
+            streamed, fixed = False, None
+            return
         if not streamed and not compact and not uniform_kinetics and n * len(clock) > dense_limit:
             tiled = TiledKineticFit(
                 model, supplied, native_clock, dt, dx, perQ, radius,
@@ -1116,8 +1155,11 @@ def fit_kinetic(
                     if enforce_completion:
                         return {"loss": np.inf, "mse": np.inf, "gradient": np.zeros(model.count)}
                     raise ValueError("The kinetics allow no continuing initiation near some positions.")
-            result = bounded.evaluate(p, need_gradient)
+            retaining = getattr(bounded, "evaluate_retaining", None)
+            result = (bounded.evaluate(p, need_gradient) if retaining is None else
+                      retaining(p, need_gradient, retain_gradient=retain_gradient and bool(budget)))
             if enforce_completion and np.max(result["survival"][-1]) > completion_tolerance:
+                bounded.release_working()
                 return {"loss": np.inf, "mse": np.inf, "gradient": np.zeros(model.count)}
             return regularize(result, p)
         if streamed:
@@ -1151,10 +1193,16 @@ def fit_kinetic(
         if tiled is None:
             return evaluate_dense(p, need_gradient, retain_gradient=retain_gradient)
         calls += 1
-        result = tiled.evaluate(p, need_gradient, enforce_completion, completion_tolerance)
+        retaining = getattr(tiled, "evaluate_retaining", None)
+        result = (tiled.evaluate(p, need_gradient, enforce_completion, completion_tolerance)
+                  if retaining is None else retaining(
+                      p, need_gradient, enforce_completion, completion_tolerance,
+                      retain_gradient=retain_gradient and bool(budget)))
         return regularize(result, p)
 
     def complete_gradient(result):
+        if result.get("gradient_ready", False):
+            return
         if "bounded_state" in result:
             bounded.complete(result)
             return
@@ -1231,6 +1279,8 @@ def fit_kinetic(
             extended = np.r_[clock, clock[-1] + np.arange(1, count + 1, dtype=float) * dt]
             # Release the old kernel/objective before budgeting its replacement.
             current = None
+            if bounded is not None:
+                bounded.release_working()
             bounded = None
             cached_operator = None
             clock = extended
@@ -1515,6 +1565,8 @@ def fit_kinetic(
         else None,
         "phase_scales": phase_scales.copy(),
     }
+    if tiled is not None and hasattr(tiled, "statistics"):
+        info.update(tiled.statistics())
     if model.temporal:
         if model.shape_index is None:
             info["weibull_shape"] = shape

@@ -217,13 +217,26 @@ class HazardOperator:
     _CHECKPOINT_BYTES = 64 * 1024**2
     _CACHE_BYTES = 64 * 1024**2
 
+    def _workspace_bytes(self, speed_tx):
+        return np.size(speed_tx) * 192
+
     def __init__(self, speed_tx, time_grid, resolution=1., periodic=False,
                  radius=2000., backend="auto", *, interpolation="cubic"):
-        from ._resources import ensure_capacity, memory_status, working_bytes
-        ensure_capacity(np.size(speed_tx) * 192, "Evaluating the space-time replication model")
-        if memory_status() is not None:
+        from ._resources import ensure_capacity, hosted, memory_status, working_bytes
+        workspace = self._workspace_bytes(speed_tx)
+        ensure_capacity(workspace, "Evaluating the space-time replication model")
+        status = memory_status()
+        if hosted():
             self._CACHE_BYTES = min(self._CACHE_BYTES, working_bytes(8 * 1024**2))
             self._CHECKPOINT_BYTES = min(self._CHECKPOINT_BYTES, working_bytes(4 * 1024**2))
+        elif status is not None:
+            # Use the normal fast caches when local RAM permits. Account for
+            # the numerical workspace first, then share the remaining room
+            # between two geometry/kinematics caches and the adjoint tape.
+            # A fourth share stays free for object overhead and other work.
+            share = max(0, status.available - workspace) // 4
+            self._CACHE_BYTES = min(self._CACHE_BYTES, share)
+            self._CHECKPOINT_BYTES = min(self._CHECKPOINT_BYTES, share)
         supplied_speed = np.asarray(speed_tx, dtype=float)
         if supplied_speed.ndim == 2 and supplied_speed.strides[0] == 0:
             self.speed = np.broadcast_to(supplied_speed[:1].copy(), supplied_speed.shape)

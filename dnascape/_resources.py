@@ -25,6 +25,7 @@ _LOCAL_SCOPE = ContextVar("dnascape_local_memory", default=None)
 _local_memory_provider = None
 _MEMORY_LOCK = RLock()
 _local_sample = None
+_local_process_tree = None
 
 
 @dataclass(frozen=True)
@@ -61,13 +62,14 @@ def _local_policy():
 
 
 def _read_local_memory(root_pid=None, *, fresh=False):
-    """Sample RAM and process RSS without adding overhead to every exported row."""
-    global _local_sample
-    now, pid = time.monotonic(), int(root_pid or os.getpid())
+    """Sample RAM/RSS often, without repeatedly enumerating the process table."""
+    global _local_sample, _local_process_tree
+    now, caller_pid = time.monotonic(), os.getpid()
+    pid = int(root_pid or caller_pid)
     with _MEMORY_LOCK:
         if not fresh and _local_sample is not None:
-            sample_pid, stamp, reading = _local_sample
-            if sample_pid == pid and now - stamp < .1:
+            sample_pid, sample_caller, stamp, reading = _local_sample
+            if sample_pid == pid and sample_caller == caller_pid and now - stamp < .1:
                 return reading
         try:
             import psutil
@@ -75,17 +77,52 @@ def _read_local_memory(root_pid=None, *, fresh=False):
             return None
         try:
             ram = psutil.virtual_memory()
-            process = psutil.Process(pid)
+            tree = _local_process_tree
+            # Discovering descendants scans the system process table on Windows.
+            # Reuse handles for one second, but refresh their RSS every 100 ms.
+            # A forced read at operation admission always discovers new workers.
+            discover = (fresh or tree is None or tree[0] != pid
+                        or tree[1] != caller_pid or now - tree[2] >= 1.)
+            if tree is None or tree[0] != pid or tree[1] != caller_pid:
+                process = psutil.Process(pid)
+                discover = True
+            else:
+                process = tree[3]
+                # psutil identity checks include creation time, so PID reuse must
+                # not leave us reading an unrelated process through an old handle.
+                if not process.is_running():
+                    process = psutil.Process(pid)
+                    discover = True
+            children = list(process.children(recursive=True) if discover else tree[4])
+            # A newly started calculation worker must count its own RSS even
+            # before the parent's next discovery. Also avoid inherited samples
+            # and process handles after fork by keying both caches by caller PID.
+            if caller_pid != pid and not any(child.pid == caller_pid and child.is_running()
+                                              for child in children):
+                children.append(psutil.Process(caller_pid))
             used = process.memory_info().rss
-            for child in process.children(recursive=True):
-                try:
-                    used += child.memory_info().rss
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+            live_children = []
+            seen = {pid}
+            for child in children:
+                if child.pid in seen:
                     continue
+                try:
+                    if not child.is_running():
+                        continue
+                    used += child.memory_info().rss
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied:
+                    # Keep the handle so a temporary access failure is retried.
+                    pass
+                live_children.append(child)
+                seen.add(child.pid)
+            stamp = now if discover else tree[2]
+            _local_process_tree = (pid, caller_pid, stamp, process, tuple(live_children))
             reading = (int(ram.total), int(ram.available), int(used))
         except (psutil.Error, OSError):
             return None
-        _local_sample = (pid, now, reading)
+        _local_sample = (pid, caller_pid, now, reading)
         return reading
 
 
@@ -173,7 +210,12 @@ def local_memory_status(policy: MemoryPolicy) -> MemoryStatus | None:
     requested = total // 2 if policy.automatic else int(policy.limit_gib * 1024**3)
     limit = max(1, min(total, requested))
     reserve = min(256 * MIB, limit // 16)
-    system_reserve = min(512 * MIB, max(64 * MIB, total // 32))
+    normal_reserve = min(512 * MIB, max(64 * MIB, total // 32))
+    # Scale the soft OS margin to the RAM available now. A fixed margin based
+    # only on total RAM can exceed all free memory and stop even disk-backed,
+    # row-wise work at a zero-allocation checkpoint. Keep a hard minimum so
+    # real system pressure still stops work before exhausting physical RAM.
+    system_reserve = min(normal_reserve, max(64 * MIB, free // 4))
     return MemoryStatus(limit, used, reserve, max(0, free - system_reserve), free, system_reserve)
 
 
@@ -204,28 +246,31 @@ def memory_status() -> MemoryStatus | None:
     return MemoryStatus(limit, used, min(limit // 3, max(64 * MIB, limit // 6)))
 
 
-def resource_message(label="This job"):
-    if not hosted():
-        return (f"Memory budget: {label} needs more RAM than is safely available. "
-                "Reduce the job size, close other applications, or adjust Memory in Settings.")
-    return (f"Online memory limit: {label} needs more memory than is safely available. "
-            "Use a smaller region, larger bin size or fewer outputs, or run DNAscape "
-            "locally for larger jobs. Your inputs and settings are unchanged.")
+def resource_message(label="This job", *, status=None, additional_bytes=0):
+    """Keep notifications focused on the issue and practical next steps."""
+    if hosted():
+        return ("Online memory limit: Not enough memory. Use a smaller region, "
+                "larger bin size or fewer outputs, or run DNAscape locally.")
+    status = memory_status() if status is None else status
+    if status is not None:
+        needed = max(0, int(additional_bytes))
+        system_limited = (status.system_available is not None
+                          and status.system_available <= max(status.budget_available, needed))
+        if not system_limited:
+            return ("The app's RAM budget is too low. Increase Maximum RAM in "
+                    "Settings > Memory, or use a smaller region or larger bin size.")
+        if status.budget_available <= needed:
+            return ("Not enough available RAM. Close other applications and increase "
+                    "Maximum RAM in Settings > Memory, or use a smaller region or larger bin size.")
+    return ("Not enough available RAM. Close other applications, "
+            "or use a smaller region or larger bin size.")
 
 
 def ensure_capacity(additional_bytes=0, label="This job"):
     status = memory_status()
     if status is not None and max(0, int(additional_bytes)) >= status.available:
-        details = (f" The next step needs about {additional_bytes / MIB:.0f} MiB; "
-                   f"{status.available / MIB:.0f} MiB is safely available."
-                   if additional_bytes else "")
-        if not hosted():
-            details += f" App budget remaining: {status.budget_available / MIB:.0f} MiB after headroom."
-            if status.system_free is not None:
-                details += (f" System available: {status.system_free / MIB:.0f} MiB"
-                            f" minus {status.system_reserve / MIB:.0f} MiB headroom.")
         error = HostedResourceError if hosted() else LocalResourceError
-        raise error(resource_message(label) + details)
+        raise error(resource_message(label, status=status, additional_bytes=additional_bytes))
 
 
 def checkpoint():

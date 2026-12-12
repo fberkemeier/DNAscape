@@ -72,6 +72,7 @@ from app.preview_plotting import (
     bind_preview_settings_updates,
     build_preview_plot_options,
     compact_color_input,
+    heatmap_palette_from_controls,
     histogram_x_limits_from_controls,
     has_finite_values,
     plotting_settings_ready,
@@ -823,8 +824,12 @@ def _render_simulation_source(
                         expected_form="auto",
                         **({"allow_positive_infinity": True} if allow_positive_infinity and allow_positive_infinity() else {}),
                     )
-                except (OSError, TypeError, ValueError) as exc:
-                    notify(str(exc), type="negative")
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    if not getattr(getattr(event, "sender", None), "is_deleted", False):
+                        notify(str(exc), type="negative")
+                    return False
+                # Navigation/reset can dispose the source during inspection.
+                if getattr(getattr(event, "sender", None), "is_deleted", False):
                     return False
                 detected_form = str(inspection.inferred_form)
                 if spatial_only:
@@ -1380,13 +1385,15 @@ def _automatic_y_limits(
     selected = select_result_output(result, spec.key)
     plot_type = (
         "Heatmap"
-        if spec.kind == "xt"
+        if spec.kind == "xt" or (view_mode == "Heatmap" and spec.kind in {"space", "time"})
         else "Boxplot"
         if view_mode == "Boxplot"
         else "Histogram"
         if spec.kind == "distribution" or view_mode == "Histogram"
         else "Line"
     )
+    if view_mode == "Heatmap" and spec.kind in {"space", "time"}:
+        return (1.0, 10.0) if log_y else (0.0, 1.0)
     plotted_values: list[Any] = [selected.values]
     if output_label == "Replication timing" and plot_type == "Line":
         profiles, standard_deviation = _replication_profile_arrays(result)
@@ -1459,7 +1466,7 @@ def _default_y_limits(
     """
 
     spec = _output_spec(output_label)
-    if spec.kind in {"distribution", "xt"} or view_mode in {"Histogram", "Boxplot"} or log_y:
+    if spec.kind in {"distribution", "xt"} or view_mode in {"Histogram", "Boxplot", "Heatmap"} or log_y:
         return None
     if spec.key == "origin_efficiency":
         return None
@@ -1476,6 +1483,8 @@ def _default_axis_labels(
     """Return labels for the quantity and frequency axes in the active view."""
 
     spec = _output_spec(output_label, result)
+    if view_mode == "Heatmap" and spec.kind in {"space", "time"}:
+        return spec.x_label, ""
     if view_mode == "Boxplot":
         return "", spec.y_label
     if spec.kind == "distribution" or view_mode == "Histogram":
@@ -1492,7 +1501,7 @@ def _result_plot_options(
     x_axis_label: str,
     y_axis_label: str,
     color: str,
-    palette: str,
+    palette: str | Sequence[str],
     view_mode: str,
     histogram_bins: int,
     density: bool,
@@ -1559,7 +1568,7 @@ def _result_plot_options(
 
     plot_type = (
         "Heatmap"
-        if spec.kind == "xt"
+        if spec.kind == "xt" or (view_mode == "Heatmap" and spec.kind in {"space", "time"})
         else "Boxplot"
         if view_mode == "Boxplot"
         else "Histogram"
@@ -1704,6 +1713,12 @@ def _combined_result_plot_options(
     line_type: str = "solid",
     line_types: Mapping[str, str] | None = None,
     curve_names: Mapping[str, str] | None = None,
+    view_mode: str = "Default",
+    palette: str | Sequence[str] = "viridis",
+    show_colorbar: bool = False,
+    log_z: bool = False,
+    invert_z: bool = False,
+    z_limits: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Build one overlay for axis-compatible one-dimensional batch outputs."""
 
@@ -1737,21 +1752,24 @@ def _combined_result_plot_options(
         for index, (item, output_value) in enumerate(zip(items, selected, strict=True))
     )
     return build_preview_plot_options(
-        plot_type="Line",
+        plot_type="Heatmap" if view_mode == "Heatmap" else "Line",
         x_limits=x_limits,
+        z_limits=z_limits,
+        log_z=log_z,
+        invert_z=invert_z,
         title=title.strip() or output_label,
         x_label=x_axis_label.strip(),
-        y_label=y_axis_label.strip(),
+        y_label=y_axis_label.strip() or ("Dataset" if view_mode == "Heatmap" else ""),
         color=lines[0].color,
-        palette="viridis",
+        palette=palette,
         histogram_bins=60,
         density=False,
         show_legend=show_legend,
-        show_colorbar=False,
+        show_colorbar=show_colorbar,
         log_y=log_y,
         invert_y=invert_y,
         y_limits=y_limits,
-        series_label=lines[0].name,
+        series_label=output_label if view_mode == "Heatmap" else lines[0].name,
         values=np.asarray(selected[0].values, dtype=float),
         x_axis=np.asarray(selected[0].x, dtype=float).reshape(-1),
         lines=lines,
@@ -1775,7 +1793,7 @@ def _render_result_plot(
     x_axis_label: str,
     y_axis_label: str,
     color: str,
-    palette: str,
+    palette: str | Sequence[str],
     view_mode: str,
     histogram_bins: int,
     density: bool,
@@ -2041,9 +2059,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                         )
 
                     automatic_region_end: float | None = None
+                    profile_region_available = False
 
                     def sync_region_to_profiles() -> None:
-                        nonlocal automatic_region_end
+                        nonlocal automatic_region_end, profile_region_available
                         sizes: set[int] = set()
                         for source, source_label in (
                             (firing_source, "Initiation rate"),
@@ -2069,21 +2088,15 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 spatial_size = array.shape[0] if array.ndim else None
                             if spatial_size is not None:
                                 sizes.add(spatial_size)
-                        if len(sizes) > 1:
-                            # Keep uploads permissive. The complete, named
-                            # consistency error is reported transactionally when
-                            # Simulate is selected.
-                            whole_region.disable()
+                        profile_region_available = len(sizes) == 1
+                        whole_region.set_enabled(not running and profile_region_available)
+                        # Temporarily missing or inconsistent profiles make the
+                        # choice inactive without erasing the user's selection.
+                        use_whole_region = bool(whole_region.value and profile_region_available)
+                        region_start.set_enabled(not running and not use_whole_region)
+                        region_end.set_enabled(not running and not use_whole_region)
+                        if not profile_region_available:
                             return
-                        if not sizes:
-                            whole_region.set_value(False)
-                            whole_region.disable()
-                            if not running:
-                                region_start.enable()
-                                region_end.enable()
-                            return
-                        if not running:
-                            whole_region.enable()
                         was_automatic = automatic_region_end is None or (
                             region_start.value == 0.0 and region_end.value == automatic_region_end
                         )
@@ -2093,8 +2106,6 @@ def render(_navigate: Callable[[str], None]) -> None:
                         if was_automatic or whole_region.value:
                             region_start.set_value(0.0)
                             region_end.set_value(automatic_region_end)
-                        region_start.set_enabled(not running and not whole_region.value)
-                        region_end.set_enabled(not running and not whole_region.value)
 
                     source_region_refresh["call"] = sync_region_to_profiles
                     resolution_x.on_value_change(sync_region_to_profiles)
@@ -2309,7 +2320,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                     spec = _output_spec(selected_label, latest_result)
                     if spec.kind not in {"space", "time"}:
                         return False
-                    if str(view.value or "Default") not in {"Default", "Circular"}:
+                    if str(view.value or "Default") not in {"Default", "Circular", "Heatmap"}:
                         return False
                     try:
                         selected = tuple(
@@ -2349,7 +2360,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                     if spec.kind in {"xt", "distribution"} and requested_view == "Circular":
                         view.set_value("Default")
                         requested_view = "Default"
-                    if spec.kind == "xt" and requested_view == "Default":
+                    if spec.kind == "distribution" and requested_view == "Heatmap":
+                        view.set_value("Default")
+                        requested_view = "Default"
+                    if (spec.kind == "xt" and requested_view == "Default") or requested_view == "Heatmap":
                         return "Heatmap"
                     if requested_view == "Boxplot":
                         return "Boxplot"
@@ -2380,7 +2394,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                         return
                     try:
                         selected_label = str(output.value or "Replication timing")
-                        if combined_preview_active():
+                        if combined_preview_active() and str(view.value or "Default") == "Heatmap":
+                            limits = (1.0, float(len(latest_items)))
+                        elif combined_preview_active():
                             spec = _output_spec(selected_label, latest_result)
                             values = [
                                 select_result_output(item.result, spec.key).values
@@ -2802,6 +2818,12 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     invert_x=bool(invert_x.value),
                                     log_y=bool(log_y.value),
                                     invert_y=bool(invert_y.value),
+                                    view_mode=str(view.value or "Default"),
+                                    palette=heatmap_palette_from_controls(plot_settings),
+                                    show_colorbar=bool(colorbar.value),
+                                    log_z=bool(log_z.value),
+                                    invert_z=bool(invert_z.value),
+                                    z_limits=axis_limits_from_controls(plot_settings, "z"),
                                 )
                                 result_chart = render_preview_chart(
                                     options,
@@ -2820,7 +2842,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     x_axis_label=str(x_axis_label.value or ""),
                                     y_axis_label=str(y_axis_label.value or ""),
                                     color=str(line_or_bar_color.value or "#b03412"),
-                                    palette=str(heatmap_palette.value or "viridis"),
+                                    palette=heatmap_palette_from_controls(plot_settings),
                                     view_mode=str(view.value or "Default"),
                                     histogram_bins=_integer(histogram_bins, "Histogram bins"),
                                     density=bool(density.value),
@@ -2879,7 +2901,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 )
                             selected = str(output.value or 'Replication timing')
                             spec = _output_spec(selected, latest_result)
-                            if spec.kind in {'space', 'time', 'xt'} and str(view.value or 'Default') in {'Default', 'Circular'}:
+                            if spec.kind in {'space', 'time', 'xt'} and str(view.value or 'Default') in {'Default', 'Circular', 'Heatmap'}:
                                 shown = tuple(item.result for item in latest_items) if combined_preview_active() else (latest_result,)
                                 selected_outputs = [select_result_output(result, spec.key) for result in shown]
                                 temporal_axes = ([input_preview_result(result, spec.key).time_grid for result in shown] if spec.kind == 'xt' else
@@ -2917,7 +2939,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                         region_start_kb=_number(region_start, "Region start"),
                         replicates=_integer(replicates, "Simulations (replicates)"),
                         geometry='periodic' if periodic.value else 'linear',
-                        whole_region=bool(whole_region.value),
+                        whole_region=bool(whole_region.value and profile_region_available),
                         data_filters=selected_filters,
                         export_filters=selected_filter_exports,
                         time_window=_number(time_window, "Time window"),
@@ -3771,7 +3793,6 @@ def render(_navigate: Callable[[str], None]) -> None:
                 x_axis_label = plot_settings.x_axis_label
                 y_axis_label = plot_settings.y_axis_label
                 line_or_bar_color = plot_settings.primary_color
-                heatmap_palette = plot_settings.heatmap_palette
                 log_x = plot_settings.log_x
                 invert_x = plot_settings.invert_x
                 log_z = plot_settings.log_z
@@ -4362,7 +4383,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                     )
                     batch_navigation.visible = multiple
                     dataset_selector_surface.visible = individual
-                    batch_color_container.visible = combined
+                    batch_color_container.visible = combined and view.value != "Heatmap"
                     raw_controls.row.set_visibility(not multiple)
                     if raw_controls.remove_button is not None:
                         raw_controls.remove_button.set_visibility(
@@ -4435,7 +4456,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                         histogram = spec.kind == "distribution"
                         boxplot = False
                     else:
-                        time_array = False
+                        time_array = requested_view == "Heatmap" and spec.kind in {"space", "time"}
                         histogram = spec.kind == "distribution" or requested_view == "Histogram"
                         boxplot = requested_view == "Boxplot"
                     sync_preview_settings_visibility(
@@ -4457,6 +4478,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                         allow_histogram=spec.kind != "xt",
                         allow_boxplot=spec.kind == "distribution",
                         allow_circular=spec.kind not in {"xt", "distribution"},
+                        allow_heatmap=spec.kind in {"space", "time"},
                         allow_individual_profiles=allow_individual_profiles,
                         allow_standard_deviation=allow_standard_deviation,
                         available_filters=tuple(
@@ -4591,7 +4613,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                             result=latest_result,
                         )
                         x_axis_label.value = default_x_label
-                        y_axis_label.value = default_y_label
+                        y_axis_label.value = (
+                            "Dataset" if view.value == "Heatmap" and combined_preview_active() else default_y_label
+                        )
                         x_axis_label.update()
                         y_axis_label.update()
                         histogram_bin_sync.sync_to_data(redraw=False)

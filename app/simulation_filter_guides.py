@@ -45,7 +45,7 @@ def add_mask_guide(options, selections, *, name, kind, time_end, show_legend,
     options.setdefault('series', []).append({
         'name': name, 'type': 'line', 'data': [], 'silent': True, 'showSymbol': False,
         'tooltip': {'show': False}, 'itemStyle': {'color': color}, 'lineStyle': {'opacity': 0},
-        'z': 3 if kind == 'xt' else 0,
+        'z': 3 if kind == 'xt' or options.get('dnascapePlotType') == 'Heatmap' else 0,
         'markArea': {'silent': True, 'label': {'show': False}, 'emphasis': {'disabled': True},
                      'itemStyle': {'color': fill},
                      'data': SimulationFilterAreas(tuple(selections), kind, time_end)},

@@ -146,6 +146,11 @@ class PreviewSettingsControls:
     y_minimum: Any
     y_maximum: Any
     reset_y_limits: Any
+    heatmap_custom_options: Any = None
+    heatmap_midpoint: Any = None
+    heatmap_low_color: Any = None
+    heatmap_middle_color: Any = None
+    heatmap_high_color: Any = None
     x_limit_editor: Any = None
     x_minimum: Any = None
     x_maximum: Any = None
@@ -1350,6 +1355,11 @@ _PREVIEW_SETTING_MARKER_SUFFIXES: dict[str, str] = {
     "primary_color": "primary-color",
     "secondary_color": "secondary-color",
     "heatmap_palette": "heatmap-palette",
+    "heatmap_custom_options": "heatmap-custom-options",
+    "heatmap_midpoint": "heatmap-midpoint",
+    "heatmap_low_color": "heatmap-low-color",
+    "heatmap_middle_color": "heatmap-middle-color",
+    "heatmap_high_color": "heatmap-high-color",
     "log_x": "log-x",
     "invert_x": "invert-x",
     "log_y": "log-y",
@@ -1464,6 +1474,7 @@ def compact_color_input(
     value: str,
     *,
     marker: str | None = None,
+    theme_accent: bool = True,
 ) -> tuple[Any, Any]:
     """Render a labelled color swatch which opens NiceGUI's picker on click."""
 
@@ -1480,14 +1491,14 @@ def compact_color_input(
 
         def sync_brand_swatch() -> None:
             control.button.classes(
-                add="dn-brand-color-swatch" if str(control.value).casefold() == "#b03412" else None,
-                remove=None if str(control.value).casefold() == "#b03412" else "dn-brand-color-swatch",
+                add="dn-brand-color-swatch" if theme_accent and str(control.value).casefold() == "#b03412" else None,
+                remove=None if theme_accent and str(control.value).casefold() == "#b03412" else "dn-brand-color-swatch",
             )
 
         control.on_value_change(sync_brand_swatch)
 
         def sync_picker_color() -> None:
-            if str(control.value).casefold() == "#b03412":
+            if theme_accent and str(control.value).casefold() == "#b03412":
                 control.picker.set_color(get_export_settings().theme_color)
 
         control.button.on_click(sync_picker_color)
@@ -1681,7 +1692,7 @@ def preview_settings_controls(
                 secondary_color_surface.visible = False
                 heatmap_palette = _mark(
                     ui.select(
-                        ["viridis", "magma", "plasma", "cividis", "coolwarm"],
+                        {**{name: name for name in PALETTES}, "custom": "Custom"},
                         value="viridis",
                         label="Heatmap palette",
                     )
@@ -1690,6 +1701,46 @@ def preview_settings_controls(
                     markers,
                     "heatmap_palette",
                 )
+                with _mark(
+                    ui.column().classes("dn-heatmap-custom-options"), markers, "heatmap_custom_options",
+                ) as heatmap_custom_options:
+                    heatmap_midpoint = _mark(
+                        ui.checkbox("Midpoint", value=False), markers, "heatmap_midpoint",
+                    )
+                    field_hint(heatmap_midpoint, "Add a third colour halfway along the scale.")
+                    with ui.row().classes("dn-heatmap-custom-stops"):
+                        _, heatmap_low_color = compact_color_input(
+                            "Low", "#2596be", marker=markers.get("heatmap_low_color"), theme_accent=False,
+                        )
+                        middle_surface, heatmap_middle_color = compact_color_input(
+                            "Mid", "#f5f0e8", marker=markers.get("heatmap_middle_color"), theme_accent=False,
+                        )
+                        middle_surface.bind_visibility_from(heatmap_midpoint, "value")
+                        _, heatmap_high_color = compact_color_input(
+                            "High", "#b03412", marker=markers.get("heatmap_high_color"), theme_accent=False,
+                        )
+                    for control, hint in (
+                        (heatmap_low_color, "Colour for the lowest heatmap values."),
+                        (heatmap_middle_color, "Colour halfway along the heatmap scale."),
+                        (heatmap_high_color, "Colour for the highest heatmap values."),
+                    ):
+                        field_hint(control, hint)
+                    heatmap_gradient = ui.element("div").classes("dn-heatmap-custom-gradient").props(
+                        'role="img" aria-label="Custom heatmap gradient"',
+                    )
+
+                def sync_custom_palette() -> None:
+                    heatmap_custom_options.visible = heatmap_palette.visible and heatmap_palette.value == "custom"
+                    colours = [heatmap_low_color.value]
+                    if heatmap_midpoint.value:
+                        colours.append(heatmap_middle_color.value)
+                    colours.append(heatmap_high_color.value)
+                    heatmap_gradient.style(f"background: linear-gradient(to right, {', '.join(colours)})")
+
+                for control in (heatmap_palette, heatmap_midpoint, heatmap_low_color,
+                                heatmap_middle_color, heatmap_high_color):
+                    control.on_value_change(sync_custom_palette)
+                sync_custom_palette()
                 with _mark(
                     ui.element("div").classes("dn-preview-fill-controls"), markers, "fill_options",
                 ) as fill_options:
@@ -1899,6 +1950,11 @@ def preview_settings_controls(
         secondary_color=secondary_color,
         secondary_color_surface=secondary_color_surface,
         heatmap_palette=heatmap_palette,
+        heatmap_custom_options=heatmap_custom_options,
+        heatmap_midpoint=heatmap_midpoint,
+        heatmap_low_color=heatmap_low_color,
+        heatmap_middle_color=heatmap_middle_color,
+        heatmap_high_color=heatmap_high_color,
         log_x=log_x,
         invert_x=invert_x,
         log_z=log_z,
@@ -1993,6 +2049,19 @@ def preview_settings_controls(
     return controls
 
 
+def heatmap_palette_from_controls(controls: PreviewSettingsControls) -> str | tuple[str, ...]:
+    """Keep custom stops in the plot arguments, including downloadable code."""
+
+    palette = str(controls.heatmap_palette.value or "viridis")
+    if palette != "custom":
+        return palette
+    colours = [str(controls.heatmap_low_color.value)]
+    if controls.heatmap_midpoint.value:
+        colours.append(str(controls.heatmap_middle_color.value))
+    colours.append(str(controls.heatmap_high_color.value))
+    return tuple(colours)
+
+
 def bind_preview_settings_updates(
     controls: PreviewSettingsControls,
     *,
@@ -2039,7 +2108,8 @@ def bind_preview_settings_updates(
         controls.invert_y,
     ):
         control.on_value_change(on_redraw)
-    for control in (controls.legend_name, controls.filter_name):
+    for control in (controls.legend_name, controls.filter_name, controls.heatmap_midpoint,
+                    controls.heatmap_low_color, controls.heatmap_middle_color, controls.heatmap_high_color):
         if control is not None:
             control.on_value_change(on_redraw)
     for control in controls.filter_guide_names.values():
@@ -2132,6 +2202,7 @@ def sync_preview_settings_visibility(
     allow_histogram: bool = True,
     allow_boxplot: bool = False,
     allow_circular: bool = True,
+    allow_heatmap: bool = False,
     allow_individual_profiles: bool = False,
     allow_standard_deviation: bool = False,
     filter_available: bool = False,
@@ -2144,8 +2215,10 @@ def sync_preview_settings_visibility(
     boxplot = plot_type == "Boxplot"
     line = plot_type in {"Line", "Circular"}
     view_options = ["Default"]
-    if not heatmap and allow_circular:
+    if (not heatmap or allow_heatmap) and allow_circular:
         view_options.append("Circular")
+    if allow_heatmap:
+        view_options.append("Heatmap")
     if allow_histogram:
         view_options.append("Histogram")
     if allow_boxplot:
@@ -2156,6 +2229,8 @@ def sync_preview_settings_visibility(
             controls.view.value = "Default"
         controls.view.update()
     controls.heatmap_palette.visible = heatmap
+    if controls.heatmap_custom_options is not None:
+        controls.heatmap_custom_options.visible = heatmap and controls.heatmap_palette.value == "custom"
     controls.z_axis_label.visible = heatmap
     controls.reverse_order.visible = not heatmap and multiple_curves
     circular = not heatmap and controls.view.value == "Circular"

@@ -53,10 +53,14 @@ class TiledKineticFit:
         halo = min(n, self.halo)
         # Do not let a long clock leave a tiny core inside a large halo:
         # that would repeatedly solve almost the same neighbourhood.
-        from ._resources import memory_status, working_bytes
+        from ._resources import hosted, memory_status, working_bytes
         tile_values = TILE_VALUES
         if memory_status() is not None:
-            tile_values = min(tile_values, working_bytes(64 * 1024**2) // 192)
+            # Hosted jobs retain their small working set. Local jobs may use
+            # the normal tile size when RAM allows, instead of repeating
+            # large influence halos around unnecessarily narrow cores.
+            maximum = 64 * 1024**2 if hosted() else TILE_VALUES * 192
+            tile_values = min(tile_values, working_bytes(maximum) // 192)
         core = min(16384, max(256, halo, tile_values // len(self.model.clock) - 2 * halo))
         if core + 2 * halo >= n:
             yield np.arange(n), slice(0, n), slice(0, n), self.periodic

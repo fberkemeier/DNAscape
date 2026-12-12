@@ -242,11 +242,8 @@ def circular_preview_options(options, *, layout="Rings", outer_radius=None, inne
                       encode={"angle": [0, 3], "radius": [1, 2, 4, 5]})
         series["dnascapeCircularSourceData"] = source
         series["data"] = [segment for segment in source if angle["min"] <= segment[0] and segment[3] <= angle["max"]]
-        series[":renderItem"] = (
-            "(params,api)=>({type:'polygon',shape:{points:["
-            "api.coord([api.value(1),api.value(0)]),api.coord([api.value(4),api.value(3)]),"
-            "api.coord([api.value(5),api.value(3)]),api.coord([api.value(2),api.value(0)])]},style:api.style()})"
-        )
+        from .preview import _band_region_renderer
+        series[":renderItem"] = _band_region_renderer(polar=True)
     for axes in (x_axes, y_axes):
         for axis in axes if isinstance(axes, list) else [axes]:
             axis.update(show=False, name="", axisPointer={"show": False, "label": {"show": False}})

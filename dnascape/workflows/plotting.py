@@ -418,7 +418,7 @@ def mapping_plot_options(
     x_label: str,
     y_label: str,
     color: str,
-    palette: str,
+    palette: str | Sequence[str],
     histogram_bins: int,
     line_width: float,
     show_markers: bool,
@@ -465,8 +465,9 @@ def mapping_plot_options(
         comparison = getattr(result, "comparisons", {}).get(fitted_key)
         if comparison is None:
             raise ValueError("The selected fit comparison was not returned by DNAscape.")
-        if plot_type != "Line":
-            raise ValueError("Observed-versus-fitted comparisons use a line plot.")
+        profile_heatmap = plot_type == "Heatmap" and comparison.form == "x"
+        if plot_type != "Line" and not profile_heatmap:
+            raise ValueError("This fit comparison requires a line plot.")
         observed = np.asarray(comparison.observed, dtype=float).reshape(-1)
         fitted = np.asarray(comparison.fitted, dtype=float).reshape(-1)
         finite = np.concatenate((finite_values(observed), finite_values(fitted)))
@@ -495,7 +496,7 @@ def mapping_plot_options(
             else _result_axis(result, kind=axis_kind, length=observed.size)
         )
         return build_preview_plot_options(
-            plot_type="Line",
+            plot_type="Heatmap" if profile_heatmap else "Line",
             aspect_ratio=aspect_ratio,
             title=title.strip() or "Observed vs fitted",
             x_limits=x_limits,
@@ -509,6 +510,9 @@ def mapping_plot_options(
             show_colorbar=show_colorbar,
             log_y=log_y,
             invert_y=invert_y,
+            log_z=log_z,
+            invert_z=invert_z,
+            z_limits=z_limits,
             y_limits=y_limits,
             series_label=series_label,
             lines=(
@@ -577,10 +581,14 @@ def mapping_plot_options(
         else _OUTPUT_LABELS.get(output_key, output_key.replace("_", " ").title())
     )
     if plot_type == "Heatmap":
-        if y_limits is None:
-            y_limits = _fraction_time_limits(result, output_key, log_y=log_y)
         output_form = str(getattr(result, "output_forms", {}).get(output_key, ""))
-        if output_form == "t":
+        if y_limits is None and output_form in {"t", "xt"}:
+            y_limits = _fraction_time_limits(result, output_key, log_y=log_y)
+        if output_form == "x" and (values.ndim == 1 or 1 in values.shape):
+            display_matrix = values.reshape(-1)
+            space_axis = _result_axis(result, kind="space", length=display_matrix.size)
+            time_axis = None
+        elif output_form == "t":
             time_axis = _result_axis(result, kind="time", length=values.size)
             space_axis = np.asarray(getattr(result, "x_axis", []), dtype=float).reshape(-1)
             if space_axis.size == 0:
@@ -589,14 +597,14 @@ def mapping_plot_options(
         elif output_form == "xt":
             matrix = np.asarray(values)
             if matrix.ndim != 2:
-                raise ValueError("Heatmap view requires a temporal or space-time mapping output.")
+                raise ValueError("Heatmap view requires a spatial, temporal or space-time profile.")
             space_axis = _result_axis(result, kind="space", length=matrix.shape[0])
             time_axis = _result_axis(result, kind="time", length=matrix.shape[1])
             # rmap returns canonical (position, time) arrays. DNAscape's
             # plotting API transposes them for a position-X, time-Y image.
             display_matrix = matrix.T
         else:
-            raise ValueError("Heatmap view requires a temporal or space-time mapping output.")
+            raise ValueError("Heatmap view requires a spatial, temporal or space-time profile.")
         return build_preview_plot_options(
             plot_type="Heatmap",
             aspect_ratio=aspect_ratio,
@@ -615,7 +623,7 @@ def mapping_plot_options(
             log_z=log_z,
             invert_y=invert_y,
             y_limits=y_limits,
-            series_label=resolved_title,
+            series_label=(series_label.strip() or resolved_title) if output_form == "x" else resolved_title,
             values=display_matrix,
             x_axis=space_axis,
             y_axis=time_axis,
@@ -766,6 +774,8 @@ def mapping_automatic_y_limits(
         )
         if comparison is None:
             raise ValueError("The selected fit comparison was not returned by DNAscape.")
+        if plot_type == "Heatmap" and comparison.form == "x":
+            return (1.0, 2.0)
         values = [comparison.observed, comparison.fitted]
         y_axis = None
         fixed_limits = None
@@ -779,8 +789,10 @@ def mapping_automatic_y_limits(
             time_length = output.shape[1]
         else:
             time_length = 0
+        if plot_type == "Heatmap" and output_form == "x" and (output.ndim == 1 or 1 in output.shape):
+            return (1.0, 10.0) if log_y else (0.0, 1.0)
         if plot_type == "Heatmap" and time_length == 0:
-            raise ValueError("Heatmap view requires a temporal or space-time output.")
+            raise ValueError("Heatmap view requires a spatial, temporal or space-time profile.")
         values = [output]
         y_axis = (
             _result_axis(result, kind="time", length=time_length)

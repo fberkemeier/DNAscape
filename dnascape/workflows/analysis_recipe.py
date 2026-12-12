@@ -56,7 +56,8 @@ def build_profile_recipe_plot(profiles, plot):
         from .analysis_transforms import analysis_values
         selected = [dict(item, values=analysis_values(item)) for item in selected]
     profile = selected[0]
-    if arguments["plot_type"] == "Heatmap":
+    spatial_heatmap = arguments["plot_type"] == "Heatmap" and profile["form"] == "x"
+    if arguments["plot_type"] == "Heatmap" and not spatial_heatmap:
         from .temporal_preview import profile_heatmap_data
         values, positions, times = profile_heatmap_data(profile)
         arguments.update(values=values, x_axis=positions, y_axis=times)
@@ -67,6 +68,8 @@ def build_profile_recipe_plot(profiles, plot):
             y=np.asarray(item["values"]).reshape(-1), **curve,
         ) for item, curve in zip(selected, curves, strict=True))
         arguments["values"] = profile["values"]
+        if spatial_heatmap:
+            arguments.update(x_axis=np.arange(np.asarray(profile["values"]).size, dtype=float), y_axis=None)
     options = build_preview_plot_options(**arguments)
     return apply_profile_presentation(options, plot.get("presentation", {}))
 

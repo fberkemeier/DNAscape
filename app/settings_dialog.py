@@ -212,12 +212,13 @@ def settings_dialog(*, on_apply: Callable[[], None]) -> SettingsDialog:
 
             memory_summary = ui.label().classes("dn-settings-note").mark("settings-memory-status")
             ui.label(
-                "Automatic uses up to half of system RAM. Budgets guide allocation checks; RAM is not reserved."
+                "Automatic uses up to half of system RAM. Turn it off to edit Maximum RAM, then click Apply. "
+                "Available system RAM still limits jobs; increasing the budget does not add RAM."
                 if not hosted() else
                 "Online memory limits are managed by the server and still apply."
             ).classes("dn-settings-note")
-            field_hint(controls["automatic_memory_budget"], "Choose a RAM budget automatically and keep system headroom.")
-            field_hint(controls["memory_limit_gib"], "Process RAM budget for allocation checks; not reserved memory.")
+            field_hint(controls["automatic_memory_budget"], "Set the app RAM budget automatically.")
+            field_hint(controls["memory_limit_gib"], "App RAM cap, limited by available system RAM.")
             field_hint(controls["cache_memory_limit_mb"], "Maximum cached history per tab; 0 disables history.")
 
             def refresh_memory() -> None:

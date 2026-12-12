@@ -321,6 +321,8 @@ def action_dock(*, on_code: Callable[[], Any] | None = None) -> Iterator[None]:
 def set_data_upload_locked(uploader: Any, locked: bool) -> None:
     """Atomically freeze or release an upload surface and its remove actions."""
 
+    if getattr(uploader, "is_deleted", False):
+        return
     state = _DATA_UPLOAD_STATES.get(uploader)
     if state is None:
         raise ValueError("The supplied control is not a DNAscape data upload surface.")
@@ -419,6 +421,8 @@ def data_upload(
         return result
 
     async def handle_rejected(event: events.UiEventArguments) -> None:
+        if event.sender.is_deleted:
+            return
         from dnascape._resources import resource_message
         size_rejection = "size" in str(event.args).lower()
         notify(
@@ -587,7 +591,8 @@ def data_upload(
                 # the visible remove button so a queued click cannot mutate an
                 # in-flight Mapping request.
                 if (
-                    upload_state.locked
+                    uploader.is_deleted
+                    or upload_state.locked
                     or inspecting_names
                     or not uploader.enabled
                     or name not in uploaded_names
@@ -612,7 +617,8 @@ def data_upload(
                 # remain disabled during inspection so a same-name replacement
                 # cannot be mistaken for the completed file it supersedes.
                 if (
-                    upload_state.locked
+                    uploader.is_deleted
+                    or upload_state.locked
                     or inspecting_names
                     or not uploader.enabled
                     or len(uploaded_names) < 2
@@ -642,6 +648,11 @@ def data_upload(
             # event tasks. Serialize them to preserve the user's file order
             # through inspection, state storage, and scientific pairing.
             async with upload_lock:
+                # A queued HTTP event can outlive a reset or a callback which
+                # rebuilt the input. Clearing handlers cannot cancel tasks
+                # already waiting for this lock; do not revive the old page.
+                if uploader.is_deleted or upload_state.locked:
+                    return False
                 allow_multiple = bool(uploader._props.get("multiple", multiple))
                 # Keep the existing completed row and page state in place while
                 # the candidate is inspected. A rejected replacement therefore
@@ -650,7 +661,7 @@ def data_upload(
                 uploaded_file_rows.refresh()
                 try:
                     accepted = await invoke_callback(on_upload, event)
-                except Exception:
+                except (Exception, asyncio.CancelledError):
                     inspecting_names.remove(event.file.name)
                     if not uploader.is_deleted:
                         uploaded_file_rows.refresh()

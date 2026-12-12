@@ -116,6 +116,7 @@ from app.preview_plotting import (
     HistogramBinSynchronizer,
     bind_preview_settings_updates,
     compact_color_input,
+    heatmap_palette_from_controls,
     histogram_x_limits_from_controls,
     plotting_settings_ready,
     preview_settings_controls,
@@ -720,7 +721,7 @@ def _render_mapping_result(
     y_label: str,
     color: str,
     secondary_color: str,
-    palette: str,
+    palette: str | Sequence[str],
     histogram_bins: int,
     line_width: float,
     show_markers: bool,
@@ -1599,8 +1600,11 @@ def _render_regions_input(
         async def uploaded(event: Any) -> bool:
             try:
                 inspection = await inspect_upload_event(event, expected_form="regions")
-            except (OSError, TypeError, ValueError) as exc:
-                on_error(str(exc))
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                if not getattr(getattr(event, "sender", None), "is_deleted", False):
+                    on_error(str(exc))
+                return False
+            if getattr(getattr(event, "sender", None), "is_deleted", False):
                 return False
             inspections[:] = [inspection]
             surface.update(kind="upload", inspections=inspections, source=source)
@@ -1803,8 +1807,13 @@ def _render_upload_input(
         async def uploaded(event: Any) -> bool:
             try:
                 inspection = await inspect_upload_event(event, expected_form="auto")
-            except (OSError, TypeError, ValueError) as exc:
-                on_error(str(exc))
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                if not getattr(getattr(event, "sender", None), "is_deleted", False):
+                    on_error(str(exc))
+                return False
+            # Inspection runs off the UI thread; a route change or reset may
+            # have disposed this source while it was in progress.
+            if getattr(getattr(event, "sender", None), "is_deleted", False):
                 return False
             candidates = [] if hosted() else list(inspections)
             replaced_index = next(
@@ -2416,6 +2425,13 @@ def _render_mapping_input(
                     desired_mode = "constants"
                 else:
                     desired_mode = "profile" if form in profile_forms else form
+                if desired_mode == "profile" and mode_control.value == "profile":
+                    uploader = surface.get("uploader")
+                    if uploader is not None and not uploader.is_deleted:
+                        # Dependence detection changes route metadata, not the
+                        # upload surface. Keep queued files on this same live
+                        # uploader; its selectors were refreshed by inspection.
+                        return
                 if desired_mode in mode_options and mode_control.value != desired_mode:
                     mode_control.value = desired_mode
                     mode_control.update()
@@ -3255,7 +3271,7 @@ def render(_navigate: Callable[[str], None]) -> None:
     batch_raw_page = {"value": 1}
     dataset_page = {"value": 1}
     region_setting_controls: dict[str, _SettingControl] = {}
-    retained_spatial_resolution: dict[str, Any] = {}
+    retained_region_settings: dict[str, Any] = {}
     mapping_setting_controls: dict[str, _SettingControl] = {}
 
     page_intro(
@@ -3816,10 +3832,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                     @ui.refreshable
                     def render_region_settings() -> None:
                         route = selected_route_state["route"]
-                        if "resolution" in region_setting_controls:
-                            retained_spatial_resolution["value"] = (
-                                region_setting_controls["resolution"].control.value
-                            )
+                        for key in ("resolution", "perQ"):
+                            if key in region_setting_controls:
+                                retained_region_settings[key] = region_setting_controls[key].control.value
                         periodic_slot.clear()
                         resolution_slot.clear()
                         time_resolution_slot.clear()
@@ -3850,14 +3865,11 @@ def render(_navigate: Callable[[str], None]) -> None:
                         time_resolution_slot.set_visibility(has_time_resolution)
                         if time_resolution is not None and time_resolution.holder is not None:
                             time_resolution.holder.move(time_resolution_slot)
-                        # Keep the requested fit grid when input forms change.
-                        if (
-                            "resolution" in region_setting_controls
-                            and "value" in retained_spatial_resolution
-                        ):
-                            region_setting_controls["resolution"].control.set_value(
-                                retained_spatial_resolution["value"]
-                            )
+                        # Region choices belong to this Mapping page, rather
+                        # than the defaults of each newly selected route.
+                        for key, value in retained_region_settings.items():
+                            if key in region_setting_controls:
+                                region_setting_controls[key].control.set_value(value)
                         sync_whole_region_bounds()
 
                     def scientific_setting_changed() -> None:
@@ -4215,7 +4227,6 @@ def render(_navigate: Callable[[str], None]) -> None:
                 preview_y_label = plot_settings.y_axis_label
                 line_or_bar_color = plot_settings.primary_color
                 second_curve_color = plot_settings.secondary_color
-                heatmap_palette = plot_settings.heatmap_palette
                 log_x = plot_settings.log_x
                 invert_x = plot_settings.invert_x
                 log_z = plot_settings.log_z
@@ -4758,15 +4769,36 @@ def render(_navigate: Callable[[str], None]) -> None:
                         render_batch_colors.refresh()
                     render_dataset_selector.refresh()
 
+                def profile_heatmap_supported() -> bool:
+                    output_key = str(preview_output.value or initial_output_key)
+                    if output_key == "fit_history":
+                        return False
+                    if output_key == _ALL_PLOTS_KEY:
+                        return latest_result is not None and any(
+                            latest_result.output_forms.get(key) in {"x", "scalar"}
+                            or key.startswith(_COMPARISON_PREFIX)
+                            and latest_result.comparisons[key.removeprefix(_COMPARISON_PREFIX)].form == "x"
+                            for key in _all_mapping_plot_outputs(latest_result)
+                        )
+                    if output_key.startswith(_COMPARISON_PREFIX):
+                        comparison = (latest_result.comparisons.get(output_key.removeprefix(_COMPARISON_PREFIX))
+                                      if latest_result is not None else None)
+                        return comparison is not None and comparison.form == "x"
+                    output_form = (
+                        latest_result.output_forms.get(_resolved_output_key(latest_result, output_key))
+                        if latest_result is not None else selected_route_state["route"].output_form
+                    )
+                    return output_form == "x"
+
                 def resolved_plot_type() -> str:
                     if preview_output.value == _ALL_PLOTS_KEY:
-                        return "Line"
+                        return "Heatmap" if view.value == "Heatmap" and profile_heatmap_supported() else "Line"
                     output_key = str(
                         preview_output.value
                         or (latest_result.primary_output if latest_result else initial_output_key)
                     )
                     if output_key.startswith(_COMPARISON_PREFIX):
-                        return "Line"
+                        return "Heatmap" if view.value == "Heatmap" and profile_heatmap_supported() else "Line"
                     actual_output_key = (
                         _resolved_output_key(latest_result, output_key)
                         if latest_result is not None
@@ -4780,6 +4812,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                     if output_form in {"t", "xt"}:
                         return "Heatmap"
                     requested_view = str(view.value or "Default")
+                    if requested_view == "Heatmap" and profile_heatmap_supported():
+                        return "Heatmap"
                     if requested_view == "Histogram":
                         return "Histogram"
                     if requested_view == "Boxplot":
@@ -4835,6 +4869,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                             and not comparison_curves
                         ),
                         allow_boxplot=dependence == "ensemble" and not multiple_curves,
+                        allow_heatmap=profile_heatmap_supported(),
                         filter_available=actual_output_key != 'fit_history' and (
                             bool(mapping_filter_controls.controls['enabled'].value)
                             or any(item.result.filter_selection is not None for item in latest_results)
@@ -5296,7 +5331,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                         y_label=str(preview_y_label.value or ""),
                         color=str(line_or_bar_color.value or "#b03412"),
                         secondary_color=str(second_curve_color.value or "#2596be"),
-                        palette=str(heatmap_palette.value or "viridis"),
+                        palette=heatmap_palette_from_controls(plot_settings),
                         histogram_bins=int(_read_number(histogram_bins, "Histogram bins")),
                         line_width=float(_read_number(line_width, "Thickness")),
                         line_type=str(plot_settings.line_type.value or "solid"),
@@ -5413,7 +5448,8 @@ def render(_navigate: Callable[[str], None]) -> None:
                                        if result.filter_selection is not None)
                     comparison = results[0].comparisons.get(output_key.removeprefix(_COMPARISON_PREFIX))
                     form = comparison.form if comparison is not None else results[0].output_forms.get(actual_key)
-                    kind = 'xt' if plot_type == 'Heatmap' else 'time' if form == 't' else 'space'
+                    kind = ('xt' if plot_type == 'Heatmap' and not options.get('dnascapeProfileHeatmap')
+                            else 'time' if form == 't' else 'space')
                     add_mask_guide(
                         options, selections, kind=kind,
                         name=str(plot_settings.filter_name.value or '').strip() or 'Mask',
@@ -5448,14 +5484,18 @@ def render(_navigate: Callable[[str], None]) -> None:
                             plot_kwargs = current_mapping_plot_settings()
                             if preview_output.value == _ALL_PLOTS_KEY:
                                 for index, key in enumerate(_all_mapping_plot_outputs(latest_result)):
-                                    form = latest_result.output_forms.get(key, "x")
+                                    comparison = latest_result.comparisons.get(key.removeprefix(_COMPARISON_PREFIX))
+                                    form = comparison.form if comparison is not None else latest_result.output_forms.get(key, "x")
+                                    profile_heatmap = view.value == "Heatmap" and form in {"x", "scalar"}
+                                    temporal_heatmap = comparison is None and form in {"t", "xt"}
                                     label = _result_preview_outputs(latest_result).get(key, key)
                                     ui.label(label.removesuffix(" (target)")).classes("dn-setting-group-title")
                                     arguments = {**plot_kwargs, "output_key": key,
-                                        "plot_type": "Heatmap" if form in {"t", "xt"} else "Line",
+                                        "plot_type": "Heatmap" if profile_heatmap or temporal_heatmap else "Line",
                                         "title": label, "series_label": label.removesuffix(" (target)"),
                                         "x_label": "Position (kb)",
-                                        "y_label": "Time (min)" if form in {"t", "xt"} else label.removesuffix(" (target)"),
+                                        "y_label": ("Dataset" if comparison is not None else "") if profile_heatmap
+                                                   else "Time (min)" if temporal_heatmap else label.removesuffix(" (target)"),
                                         "y_limits": None, "aspect_ratio": 2.5 if form in {"t", "xt"} else plot_kwargs["aspect_ratio"],
                                     }
                                     shown = _mapping_constant_profile(latest_result, key)
@@ -6069,7 +6109,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                         preview_y_label.value = output_label
                     elif plot_type == "Heatmap":
                         preview_x_label.value = "Position (kb)"
-                        preview_y_label.value = "Time (min)"
+                        preview_y_label.value = (
+                            "Dataset" if output_key.startswith(_COMPARISON_PREFIX)
+                            else "" if profile_heatmap_supported() else "Time (min)"
+                        )
                     else:
                         dependence = (
                             latest_result.output_dependence
@@ -6092,7 +6135,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                     # Combined/view pairing.
                     sync_batch_presentation()
                     histogram_bin_sync.sync_to_data(redraw=False)
-                    refresh_axis_range()
+                    # A change of view changes the meaning of Y (signal,
+                    # distribution count, time or a neutral profile strip).
+                    populate_automatic_y_limits()
 
                 def refresh_preview_output() -> None:
                     apply_preview_output()
