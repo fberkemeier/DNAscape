@@ -155,45 +155,80 @@ def _fraction_time_axis(fields, n_positions, resolution_time=5.0, time_grid=None
     return np.arange(0.0, max_time + resolution_time, resolution_time)
 
 
+def _sample_time_grid(rows, source, clock, minimum_step):
+    """Interpolate time rows, holding endpoint values beyond the supplied clock."""
+    # Extending the integration horizon just appends copies of the last row.
+    # Avoid gathering the entire space-time input twice for that common case.
+    shared = min(len(clock), len(source))
+    if (rows.shape[1] > 1 and shared and np.array_equal(source[:shared], clock[:shared])
+            and np.isfinite(rows).all()):
+        out = np.empty((len(clock), rows.shape[1]))
+        out[:shared] = rows[:shared]
+        out[shared:] = rows[-1]
+        return out
+    lower = np.clip(np.searchsorted(source, clock, side="right") - 1, 0, len(rows) - 1)
+    upper = np.minimum(lower + 1, len(rows) - 1)
+    denominator = np.maximum(source[upper] - source[lower], minimum_step)
+    weight = np.clip((clock - source[lower]) / denominator, 0.0, 1.0)
+    if len(clock) * rows.shape[1] < 65536:
+        return (1. - weight[:, None]) * rows[lower] + weight[:, None] * rows[upper]
+    out = np.empty((len(clock), rows.shape[1]))
+    block = max(1, 65536 // rows.shape[1])
+    for start in range(0, len(clock), block):
+        check_cancelled()
+        s = slice(start, start + block)
+        w = weight[s, None]
+        np.multiply(1. - w, rows[lower[s]], out=out[s])
+        out[s] += w * rows[upper[s]]
+    return out
+
+
 def _interp_time_rows(arr, time_grid, resolution_time):
     arr = np.asarray(arr, dtype=float)
     if arr.shape[0] == time_grid.size:
         return arr.copy()
 
     source_time = time_grid[0] + np.arange(arr.shape[0], dtype=float) * float(resolution_time)
-    idx = np.searchsorted(source_time, time_grid, side="right") - 1
-    idx = np.clip(idx, 0, source_time.size - 1)
-    nxt = np.clip(idx + 1, 0, source_time.size - 1)
-    denom = np.maximum(source_time[nxt] - source_time[idx], 1e-12)
-    w = np.clip((time_grid - source_time[idx]) / denom, 0.0, 1.0)
-    return (1.0 - w)[:, None] * arr[idx] + w[:, None] * arr[nxt]
+    return _sample_time_grid(arr, source_time, time_grid, 1e-12)
+
+
+def _field_samples(field, n, t, resolution_time, name, positive):
+    """Validate only the varying dimensions before broadcasting."""
+    values = np.asarray(field, dtype=float)
+    if values.size == 1:
+        base = values.reshape(1, 1).copy()
+    elif values.ndim == 1 and values.size == n:
+        base = values.reshape(1, n).copy()
+    elif values.ndim == 2 and values.shape[0] == 1 and values.shape[1] > 1:
+        base = _interp_time_rows(values.reshape(-1, 1), t, resolution_time)
+    elif values.ndim == 2 and values.shape[1] == 1:
+        if values.shape[0] != n:
+            raise ValueError(f"{name} column profiles must match the number of positions.")
+        base = values.reshape(1, n).copy()
+    elif values.ndim == 2 and values.shape[0] == n:
+        base = _interp_time_rows(values.T, t, resolution_time)
+    else:
+        raise ValueError(
+            f"{name} must be scalar, x-dependent, time-dependent, or space-time dependent."
+        )
+    if np.any(~np.isfinite(base)) or np.any(base < 0):
+        raise ValueError(f"{name} must contain finite values >= 0.")
+    if positive and np.any(base <= 0):
+        raise ValueError(f"{name} must contain finite positive values.")
+    return base
+
+
+def _compact_space_time_field(field, n_time, n, t, resolution_time, name, positive=False):
+    """Use a read-only view for dimensions that do not vary."""
+    base = _field_samples(field, n, t, resolution_time, name, positive)
+    return np.broadcast_to(base, (n_time, n))
 
 
 def _expand_space_time_field(field, n_time, n_positions, time_grid, resolution_time, name, positive=False):
-    arr = np.asarray(field, dtype=float)
-    if arr.size == 1:
-        out = np.full((n_time, n_positions), float(arr.reshape(-1)[0]), dtype=float)
-    elif arr.ndim == 1:
-        if arr.size != n_positions:
-            raise ValueError(f"{name} must be scalar, x-dependent, time-dependent, or space-time dependent.")
-        out = np.broadcast_to(arr[None, :], (n_time, n_positions)).copy()
-    elif arr.ndim == 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
-        temporal = _interp_time_rows(arr.reshape(-1, 1), time_grid, resolution_time).reshape(-1)
-        out = np.broadcast_to(temporal[:, None], (n_time, n_positions)).copy()
-    elif arr.ndim == 2 and arr.shape[1] == 1:
-        if arr.shape[0] != n_positions:
-            raise ValueError(f"{name} column profiles must match the number of positions.")
-        out = np.broadcast_to(arr.reshape(1, -1), (n_time, n_positions)).copy()
-    elif arr.ndim == 2 and arr.shape[0] == n_positions:
-        out = _interp_time_rows(arr.T, time_grid, resolution_time)
-    else:
-        raise ValueError(f"{name} must be scalar, x-dependent, time-dependent, or space-time dependent.")
-
-    if np.any(~np.isfinite(out)) or np.any(out < 0):
-        raise ValueError(f"{name} must contain finite values >= 0.")
-    if positive and np.any(out <= 0):
-        raise ValueError(f"{name} must contain finite positive values.")
-    return out
+    """Return independent writable samples for callers that need a dense field."""
+    base = _field_samples(field, n_positions, time_grid, resolution_time, name, positive)
+    shape = n_time, n_positions
+    return base if base.shape == shape else np.broadcast_to(base, shape).copy()
 
 
 def _integrate_cdf_between(cdf_row, x, left, right):
@@ -403,7 +438,9 @@ def map_replicated_fraction_xt(
         max_time=max_time,
     )
 
-    from ._forward_fraction import DENSE_FRACTION_VALUES, mapped_fraction
+    from ._forward_fraction import (
+        DENSE_FRACTION_VALUES, _fraction_inplace, _forward_transport, mapped_fraction,
+    )
     from ._resources import hosted
     if not hosted() and backend != "legacy" and int(n_bins) * t.size > DENSE_FRACTION_VALUES:
         if t[0] < 0:
@@ -440,21 +477,20 @@ def map_replicated_fraction_xt(
 
     if (backend == "auto" and _field_time_length(fork_speed, int(n_bins)) is None
             and _field_time_length(initiation_rate, int(n_bins)) is None):
-        from ._hazard_static import StationaryHazard
+        from ._kinetic_static_fit import FixedSpatialHazard
 
         if t[0] < 0:
             raise ValueError("Replication time grids cannot start before zero.")
         leading = t[0] > 0
         clock = np.insert(t, 0, 0.0) if leading else t
         stationary = np.broadcast_to(np.asarray(initiation_rate, dtype=float).reshape(-1), (int(n_bins),))
-        stationary_speed = np.broadcast_to(np.asarray(fork_speed,dtype=float).reshape(-1),(int(n_bins),))
-        operator = StationaryHazard(stationary_speed, clock,
-                                        resolution=resolution, periodic=bool(perQ), radius=radius)
+        stationary_speed = np.broadcast_to(np.asarray(fork_speed, dtype=float).reshape(-1), (int(n_bins),))
+        operator = FixedSpatialHazard(stationary_speed, clock, resolution, bool(perQ), radius)
         volume = operator.forward(stationary)
-        return -np.expm1(-np.maximum(volume[1:] if leading else volume, 0.0)).T
+        return _fraction_inplace(volume[int(leading):]).T
 
-    I = _expand_space_time_field(initiation_rate, t.size, int(n_bins), t, resolution_time, "initiation_rate")
-    v = _expand_space_time_field(fork_speed, t.size, int(n_bins), t, resolution_time, "fork_speed", positive=True)
+    I = _compact_space_time_field(initiation_rate, t.size, int(n_bins), t, resolution_time, "initiation_rate")
+    v = _compact_space_time_field(fork_speed, t.size, int(n_bins), t, resolution_time, "fork_speed", positive=True)
 
     if t[0] < 0:
         raise ValueError("Replication time grids cannot start before zero.")
@@ -467,25 +503,24 @@ def map_replicated_fraction_xt(
     if backend != "legacy":
         from ._hazard import HazardOperator
         from ._hazard_fft import ConstantSpeedConvolution
-        from ._hazard_transport import FastTransportHazard
         from ._hazard_uniform import UniformKineticsHazard
-        from ._hazard_stationary_source import StationarySourceHazard
+        from ._kinetic_ir_t import TemporalStationary
 
+        args = (v, t, resolution, bool(perQ), radius)
         if backend == "auto" and t.size > 1 and np.all(I == I[:, :1]) and np.all(v == v[:, :1]):
-            operator = UniformKineticsHazard(v, t, resolution, bool(perQ), radius)
-        elif (backend == 'auto' and StationarySourceHazard.applicable(v,t) and np.all(I == I[:1])
-                and np.all(v == v[:,:1])):
-            operator = StationarySourceHazard(v,t,resolution,bool(perQ),radius)
+            operator = UniformKineticsHazard(*args, compress=True)
+            volumes = operator.forward(I)[int(leading):]
+            return _fraction_inplace(volumes)[:, operator.groups].T
+        elif (backend == "auto" and TemporalStationary.applicable(v, t)
+              and np.all(I == I[:1]) and np.all(v == v[:, :1])):
+            operator = TemporalStationary(*args, differentiate_speed=False)
         elif backend == "auto" and ConstantSpeedConvolution.applicable(v, t):
-            operator = ConstantSpeedConvolution(v, t, resolution, bool(perQ), radius)
+            operator = ConstantSpeedConvolution(*args)
         elif backend == "auto":
-            operator = FastTransportHazard(v, t, resolution, bool(perQ), radius, uniform_speed=True)
+            operator = _forward_transport(args)
         else:
             operator = HazardOperator(v, t, resolution=resolution, periodic=bool(perQ), radius=radius, backend=backend)
-        A = operator.forward(I)
-        if leading:
-            A = A[1:]
-        return -np.expm1(-np.maximum(A, 0.0)).T
+        return _fraction_inplace(operator.forward(I)[int(leading):]).T
 
     v_raw = np.asarray(fork_speed, dtype=float)
     if perQ:

@@ -249,14 +249,7 @@ class TemporalUniform(UniformKineticsHazard):
         nt = len(self.t)
         if nt == 1 or self.groups is None and self.n > 1:
             return super().backward(dH, with_speed=with_speed)
-        # The short (left) distances are consecutive. The far distances are
-        # a repeated interior endpoint, then the reversed remaining entries.
-        q = np.zeros((nt, len(self.distances)))
-        q[:, self.left] = dH
-        last = self.right[0]
-        count = np.count_nonzero(self.right == last)
-        q[:, last] += np.sum(dH[:, :count], axis=1)
-        q[:, self.right[count:]] += dH[:, count:]
+        q = self._combine_directions(dH)
         q[0] = 0.
         k = self.index.ravel()
         total = q.sum(axis=1)

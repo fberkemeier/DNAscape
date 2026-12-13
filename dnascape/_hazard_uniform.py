@@ -52,10 +52,11 @@ class UniformKineticsHazard:
         dt = self.dt[index]
         a1 = s * s / (2.0 * dt)
         a0 = s - a1
-        c1 = s**3 / (3.0 * dt)
+        cube = s**3
+        c1 = cube / (3.0 * dt)
         c0 = 0.5 * s * s - c1
         e1 = s**4 / (8.0 * dt)
-        e0 = s**3 / 6.0 - e1
+        e0 = cube / 6.0 - e1
         return a0, a1, c0, c1, e0, e1
 
     def _partial(self, index, s, rate, velocity, travel):
@@ -105,7 +106,19 @@ class UniformKineticsHazard:
         report_measured_work(1.0)
         return np.maximum(result, 0.0)
 
-    def backward(self, dH, with_speed=True):
+    def _combine_directions(self, dH):
+        nt = len(self.t)
+        # The short (left) distances are consecutive. The far distances are
+        # a repeated interior endpoint, then the reversed remaining entries.
+        q = np.zeros((nt, len(self.distances)))
+        q[:, self.left] = dH
+        last = self.right[0]
+        count = np.count_nonzero(self.right == last)
+        q[:, last] += np.sum(dH[:, :count], axis=1)
+        q[:, self.right[count:]] += dH[:, count:]
+        return q
+
+    def backward(self, dH, with_speed=True, *, with_rate=True):
         if self._state is None:
             raise RuntimeError("Record a prediction before differentiating it.")
         check_cancelled()
@@ -114,37 +127,45 @@ class UniformKineticsHazard:
             return np.zeros(shape), np.zeros(shape)
         rate, velocity, travel, A, B, index, s, As = self._state
         g = np.asarray(dH)
-        q = np.stack(
-            [
-                np.bincount(self.left, row, minlength=len(self.distances))
-                + np.bincount(self.right, row, minlength=len(self.distances))
-                for row in g
-            ]
-        )
+        if self.groups is not None or self.n == 1:
+            q = self._combine_directions(g)
+        else:
+            q = np.stack(
+                [
+                    np.bincount(self.left, row, minlength=len(self.distances))
+                    + np.bincount(self.right, row, minlength=len(self.distances))
+                    for row in g
+                ]
+            )
         q[0] = 0.0
-        ga = np.sum(q * travel[:, None], axis=1)
+        gib = q
         gb = -q.sum(axis=1)
-        gd = np.sum(q * (A[:, None] - As), axis=1)
-        gia, gib = q * (self.distances - travel[:, None]), q
-        ga += np.bincount(index.ravel(), gia.ravel(), minlength=len(self.t))
         gb += np.bincount(index.ravel(), gib.ravel(), minlength=len(self.t))
+        if with_speed:
+            gd = np.sum(q * (A[:, None] - As), axis=1)
+        gia = None
+        if with_rate:
+            ga = np.sum(q * travel[:, None], axis=1)
+            gia = q * (self.distances - travel[:, None])
+            ga += np.bincount(index.ravel(), gia.ravel(), minlength=len(self.t))
         gi, gv = np.zeros(len(self.t)), np.zeros(len(self.t))
 
         def partial_pullback(indices, duration, wa, wb):
             a0, a1, c0, c1, e0, e1 = self._moments(indices, duration)
             il, ir = rate[indices], rate[indices + 1]
-            vl, vr = velocity[indices], velocity[indices + 1]
-            slope = (vr - vl) / self.dt[indices]
-            gi[:] += np.bincount(
-                indices.ravel(),
-                (wa * a0 + wb * (travel[indices] * a0 + vl * c0 + slope * e0)).ravel(),
-                minlength=len(self.t),
-            )
-            gi[:] += np.bincount(
-                (indices + 1).ravel(),
-                (wa * a1 + wb * (travel[indices] * a1 + vl * c1 + slope * e1)).ravel(),
-                minlength=len(self.t),
-            )
+            if with_rate:
+                vl, vr = velocity[indices], velocity[indices + 1]
+                slope = (vr - vl) / self.dt[indices]
+                gi[:] += np.bincount(
+                    indices.ravel(),
+                    (wa * a0 + wb * (travel[indices] * a0 + vl * c0 + slope * e0)).ravel(),
+                    minlength=len(self.t),
+                )
+                gi[:] += np.bincount(
+                    (indices + 1).ravel(),
+                    (wa * a1 + wb * (travel[indices] * a1 + vl * c1 + slope * e1)).ravel(),
+                    minlength=len(self.t),
+                )
             if with_speed:
                 gd[:] += np.bincount(
                     indices.ravel(), (wb * (il * a0 + ir * a1)).ravel(), minlength=len(self.t)
@@ -158,7 +179,7 @@ class UniformKineticsHazard:
                 )
 
         partial_pullback(index, s, gia, gib)
-        interval_a = np.cumsum(ga[:0:-1])[::-1]
+        interval_a = np.cumsum(ga[:0:-1])[::-1] if with_rate else None
         interval_b = np.cumsum(gb[:0:-1])[::-1]
         partial_pullback(np.arange(len(self.dt)), self.dt, interval_a, interval_b)
         if with_speed:
@@ -166,8 +187,9 @@ class UniformKineticsHazard:
             gv[:-1] += interval_d
             gv[1:] += interval_d
         shape = (len(self.t), 1) if self.groups is not None else self.speed.shape
-        rate_gradient = np.zeros(shape)
-        rate_gradient[:, 0] = gi
+        rate_gradient = np.zeros(shape) if with_rate else np.broadcast_to(0., shape)
+        if with_rate:
+            rate_gradient[:, 0] = gi
         speed_gradient = np.zeros(shape) if with_speed else np.broadcast_to(0.0, shape)
         if with_speed:
             speed_gradient[:, 0] = gv

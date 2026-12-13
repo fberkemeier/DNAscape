@@ -1327,12 +1327,6 @@ def _friendly_label(name: str) -> str:
     return _FEATURE_LABELS.get(name, name.replace("_", " ").capitalize())
 
 
-def _target_records(table: Any) -> tuple[dict[str, Any], ...]:
-    if hasattr(table, "to_dict"):
-        return tuple(table.to_dict(orient="records"))
-    return tuple(dict(record) for record in table)
-
-
 def _normalise_kind(kind: Any) -> DataForm:
     value = str(kind).strip().lower()
     if value not in DATA_FORMS:
@@ -2040,8 +2034,7 @@ def get_mapping_catalog() -> MappingCatalog:
 
     from dnascape import rmap
 
-    target_table = rmap.targets(implemented=True)
-    target_records = _target_records(target_table)
+    target_records = rmap.targets(implemented=True, as_records=True)
     public_target_ids = tuple(str(record["target"]) for record in target_records)
     descriptions = {
         str(record["target"]): str(record.get("description", "")) for record in target_records

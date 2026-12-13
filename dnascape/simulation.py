@@ -2,6 +2,7 @@
 
 import heapq
 import inspect
+import math
 import os
 import tempfile
 import time
@@ -240,6 +241,19 @@ def _positive_speed_samples(rng, mean, standard_deviation, *, size):
     giving 1/v an infinite mean and arbitrarily large bin-crossing artifacts.
     Matching lognormal moments avoids that singularity without a speed floor.
     """
+    if size == 1 and isinstance(mean, (float, np.float64)) and isinstance(rng, np.random.Generator):
+        # Temporal crossings draw one cell at a time. Preserve the generator
+        # stream and lognormal moments without vectorising the intermediates.
+        if standard_deviation == 0:
+            return np.array([mean])
+        log_mean = np.log(mean)
+        variance = np.logaddexp(0., 2 * (np.log(standard_deviation) - log_mean))
+        value = rng.lognormal(log_mean - .5 * variance, np.sqrt(variance))
+        if not math.isfinite(value) or value <= 0.:
+            raise ValueError(
+                "Speed variation exceeds the numeric range. Reduce the standard deviation or increase the input speed."
+            )
+        return np.array([value])
     means = np.broadcast_to(np.asarray(mean, dtype=float), (size,))
     if standard_deviation == 0:
         return means.copy()
@@ -469,6 +483,80 @@ def _replicon_lengths(src, arrival_times, fired_idx, resolution_space, max_rep_t
     return lengths[completed].astype(float) * resolution_space
 
 
+def _propagate(times, forward, backward, periodic, *, edges=None):
+    """Compute arrival times and ownership in the original addition order.
+
+    For fixed crossing costs, cut a ring at the earliest proposal. No path
+    through that site can beat its own proposal, so two linear scans suffice.
+    With time-varying costs keep the chronological queue on a ring, including
+    its exact draw order for stochastic speeds.
+    """
+    n = len(times)
+    arrival = times.copy()
+    source = np.arange(n, dtype=np.int32)
+    previous = source.copy()
+    direction = np.zeros(n, float)
+    # Memory views keep the scalar recurrence in native Python numbers
+    # instead of allocating NumPy scalars for each crossing.
+    g, src, prev, fd = map(memoryview, (arrival, source, previous, direction))
+    if periodic and edges is None:
+        visited = bytearray(n)
+        queue = [(value, i) for i, value in enumerate(g) if math.isfinite(value)]
+        heapq.heapify(queue)
+        steps = 0
+        while queue:
+            if steps % 1024 == 0:
+                check_cancelled()
+            steps += 1
+            time_u, u = heapq.heappop(queue)
+            if visited[u] or time_u > g[u]:
+                continue
+            visited[u] = 1
+            for sign, crossing in ((1, forward), (-1, backward)):
+                v = (u + sign) % n
+                w = crossing(time_u, v)
+                if not math.isfinite(w):
+                    continue
+                cand = time_u + w
+                if cand < g[v]:
+                    g[v], src[v], prev[v], fd[v] = cand, src[u], u, sign
+                    heapq.heappush(queue, (float(cand), v))
+                elif cand == g[v] and prev[v] != v and fd[v] == -sign:
+                    fd[v] = 0.
+        return arrival, source, previous, direction
+
+    if edges is not None:
+        left, right = map(memoryview, edges)
+    first = int(np.argmin(times)) if periodic else 0
+    u = first
+    for i in range(1, n):
+        if i % 1024 == 0:
+            check_cancelled()
+        k = (first + i) % n if periodic else i
+        cand = g[u] + (left[k] if edges is not None else forward(g[u], k))
+        if cand < g[k]:
+            g[k], src[k], prev[k], fd[k] = cand, src[u], u, 1.
+        u = k
+
+    u = first if periodic else n - 1
+    for i in range(1, n):
+        if i % 1024 == 0:
+            check_cancelled()
+        k = (first - i) % n if periodic else n - 1 - i
+        cand = g[u] + (right[k] if edges is not None else backward(g[u], k))
+        if cand < g[k]:
+            g[k], src[k], prev[k], fd[k] = cand, src[u], u, -1.
+        elif periodic and cand == g[k] and fd[k] == 1.:
+            # A tie keeps the predecessor visited first by the priority
+            # queue (arrival time, then site index), with net direction zero.
+            other = prev[k]
+            if (g[u], u) < (g[other], other):
+                src[k], prev[k] = src[u], u
+            fd[k] = 0.
+        u = k
+    return arrival, source, previous, direction
+
+
 def simulate_replication(
     initiation_rate=None,
     fork_speed=1.4,
@@ -615,8 +703,8 @@ def simulate_replication(
     shared_stalls = stall_shared_directions and has_stalls
     stall_left_mask = rng.random(n) < p
     stall_right_mask = stall_left_mask if shared_stalls else rng.random(n) < p
-    stall_delay_left = np.zeros(n, float)
-    stall_delay_right = np.zeros(n, float)
+    stall_delay_left = np.zeros(n, float) if has_stalls else np.broadcast_to(0., (n,))
+    stall_delay_right = stall_delay_left if shared_stalls or not has_stalls else np.zeros(n, float)
     if has_stalls:
         def sample_delays(mask, delays):
             if np.ndim(tau) == 0:
@@ -631,102 +719,102 @@ def simulate_replication(
                 if finite.any():
                     delays[finite] = rng.exponential(scale=tau[finite], size=int(finite.sum()))
         sample_delays(stall_left_mask, stall_delay_left)
-        if shared_stalls:
-            stall_delay_right[:] = stall_delay_left
-        else:
+        if not shared_stalls:
             sample_delays(stall_right_mask, stall_delay_right)
+    del stall_left_mask, stall_right_mask
+
+    edges = None
+    temporal = (memoryview(inv_v_xt) if inv_v_xt is not None else
+                memoryview(inv_v_t) if inv_v_t is not None else None)
+    delay_forward, delay_backward = memoryview(stall_delay_left), memoryview(stall_delay_right)
 
     def _row_for_time(t):
-        if not np.isfinite(t) or t < 0.0:
+        if not math.isfinite(t) or t < 0.:
             return 0
-        r = int(t // resolution_time)
-        if inv_v_t is not None or inv_v_xt is not None:
-            if Tv is None:
-                raise RuntimeError("A time-dependent speed field has no time axis.")
-            if r >= Tv:
-                r = Tv - 1
-        return r
+        return min(int(t // resolution_time), Tv - 1)
 
     def _edge_forward(t_here, k_to):
-        if inv_v_xt is not None:
-            r = _row_for_time(t_here)
-            return resolution_space * inv_v_xt[r, k_to] + stall_delay_left[k_to]
-        if inv_v_t is not None:
-            r = _row_for_time(t_here)
-            return resolution_space * inv_v_t[r] + stall_delay_left[k_to]
-        if inv_v_x is not None:
-            return resolution_space * inv_v_x[k_to] + stall_delay_left[k_to]
-        if inv_v_scalar is None:
-            raise RuntimeError("The prepared fork-speed field has an invalid kind.")
-        return resolution_space * inv_v_scalar + stall_delay_left[k_to]
+        r = _row_for_time(t_here)
+        inverse = temporal[r, k_to] if inv_v_xt is not None else temporal[r]
+        return resolution_space * inverse + delay_forward[k_to]
 
     def _edge_backward(t_here, k_to):
-        if inv_v_xt is not None:
-            r = _row_for_time(t_here)
-            return resolution_space * inv_v_xt[r, k_to] + stall_delay_right[k_to]
-        if inv_v_t is not None:
-            r = _row_for_time(t_here)
-            return resolution_space * inv_v_t[r] + stall_delay_right[k_to]
-        if inv_v_x is not None:
-            return resolution_space * inv_v_x[k_to] + stall_delay_right[k_to]
-        if inv_v_scalar is None:
-            raise RuntimeError("The prepared fork-speed field has an invalid kind.")
-        return resolution_space * inv_v_scalar + stall_delay_right[k_to]
+        r = _row_for_time(t_here)
+        inverse = temporal[r, k_to] if inv_v_xt is not None else temporal[r]
+        return resolution_space * inverse + delay_backward[k_to]
 
-    if fork_speed_std > 0:
-        if v_kind in {"scalar", "x"}:
+    if v_kind in {"scalar", "x"}:
+        if fork_speed_std > 0:
             means = 1.0 / inv_v_values
             inverse_forward = 1.0 / _positive_speed_samples(rng, means, fork_speed_std, size=n)
             inverse_backward = 1.0 / _positive_speed_samples(rng, means, fork_speed_std, size=n)
-
-            def _edge_forward(t_here, k_to):
-                return resolution_space * inverse_forward[k_to] + stall_delay_left[k_to]
-
-            def _edge_backward(t_here, k_to):
-                return resolution_space * inverse_backward[k_to] + stall_delay_right[k_to]
+            forward_time = resolution_space * inverse_forward
+            backward_time = resolution_space * inverse_backward
         else:
-            # Sample only encountered space-time cells. Reuse each draw when
-            # propagation is revisited (for example with fork-coupled factors),
-            # without allocating two additional full space-time matrices.
-            forward_samples = {}
-            backward_samples = {}
+            inverse = inv_v_scalar if inv_v_scalar is not None else inv_v_x
+            forward_time = backward_time = resolution_space * inverse
+        if has_stalls:
+            edges = (forward_time + stall_delay_left, backward_time + stall_delay_right)
+        else:
+            edges = (np.broadcast_to(forward_time, (n,)), np.broadcast_to(backward_time, (n,)))
+        del forward_time, backward_time
+    elif fork_speed_std > 0:
+        # With fork coupling a crossing can be revisited at another time.
+        # Otherwise each direction visits a destination once. Remember only
+        # the completed crossing durations needed for optional head counts.
+        coupled = ffiring_nr is not None and ffiring_forkQ
+        forward_samples = {} if coupled else None
+        backward_samples = {} if coupled else None
+        save_times = not coupled and (time_statsQ or _fork_interval_sink is not None)
+        forward_times = np.empty(n) if save_times else None
+        backward_times = np.empty(n) if save_times else None
 
-            def stochastic_speed(row, k_to, samples):
+        def stochastic_speed(row, k_to, samples):
+            if samples is not None:
                 key = row * n + k_to
-                if key not in samples:
-                    inverse = inv_v_t[row] if inv_v_t is not None else inv_v_xt[row, k_to]
-                    samples[key] = _positive_speed_samples(rng, 1.0 / inverse, fork_speed_std, size=1)[0]
-                return samples[key]
+                if key in samples:
+                    return samples[key]
+            inverse = inv_v_t[row] if inv_v_t is not None else inv_v_xt[row, k_to]
+            value = _positive_speed_samples(rng, 1.0 / inverse, fork_speed_std, size=1)[0]
+            if samples is not None:
+                samples[key] = value
+            return value
 
-            def stochastic_crossing(t_here, k_to, samples):
-                # Integrate distance over clock slices. Freezing entry speed
-                # over a long crossing can let a later fork arrive first,
-                # violating the FIFO condition used by propagation.
-                if not np.isfinite(t_here):
-                    return np.inf
-                current = t_here
-                remaining = resolution_space
-                row = _row_for_time(current)
-                while True:
-                    if row % 256 == 0:
-                        check_cancelled()
-                    speed = stochastic_speed(row, k_to, samples)
-                    if row == Tv - 1:
-                        return current - t_here + remaining / speed
-                    boundary = (row + 1) * resolution_time
-                    available_time = max(0., boundary - current)
-                    distance = available_time * speed
-                    if remaining <= distance:
-                        return current - t_here + remaining / speed
-                    remaining -= distance
-                    current = max(current, boundary)
-                    row += 1
+        def stochastic_crossing(t_here, k_to, samples):
+            # Integrate distance over clock slices. Freezing entry speed
+            # over a long crossing can let a later fork arrive first,
+            # violating the FIFO condition used by propagation.
+            if not math.isfinite(t_here):
+                return np.inf
+            current = t_here
+            remaining = resolution_space
+            row = _row_for_time(current)
+            while True:
+                if row % 256 == 0:
+                    check_cancelled()
+                speed = stochastic_speed(row, k_to, samples)
+                if row == Tv - 1:
+                    return current - t_here + remaining / speed
+                boundary = (row + 1) * resolution_time
+                available_time = max(0., boundary - current)
+                distance = available_time * speed
+                if remaining <= distance:
+                    return current - t_here + remaining / speed
+                remaining -= distance
+                current = max(current, boundary)
+                row += 1
 
-            def _edge_forward(t_here, k_to):
-                return stochastic_crossing(t_here, k_to, forward_samples) + stall_delay_left[k_to]
+        def _edge_forward(t_here, k_to):
+            duration = stochastic_crossing(t_here, k_to, forward_samples)
+            if save_times:
+                forward_times[k_to] = duration
+            return duration + delay_forward[k_to]
 
-            def _edge_backward(t_here, k_to):
-                return stochastic_crossing(t_here, k_to, backward_samples) + stall_delay_right[k_to]
+        def _edge_backward(t_here, k_to):
+            duration = stochastic_crossing(t_here, k_to, backward_samples)
+            if save_times:
+                backward_times[k_to] = duration
+            return duration + delay_backward[k_to]
 
     # firing proposals t0
     t0 = np.full(n, np.inf, float)
@@ -775,12 +863,22 @@ def simulate_replication(
         )
         if H.shape != rates_xt.shape:
             raise ValueError("Prepared firing cumulative hazard does not match initiation_rate.")
-        ge = H >= target[None, :]
-        hit = ge.any(axis=0)
-        j = np.argmax(ge, axis=0).astype(np.int64, copy=False)
+        # A proposal crosses its threshold once. Search the monotone
+        # hazard columns without a full time-by-position boolean matrix.
+        hit = target <= H[-1] if len(H) else np.zeros(n, dtype=bool)
         if np.any(hit):
-            jh = j[hit]
             kh = np.flatnonzero(hit).astype(np.int64, copy=False)
+            if len(H) <= 16:
+                jh = np.argmax(H >= target, axis=0)[kh]
+            else:
+                goals = target[kh]
+                jh = np.zeros(kh.size, dtype=np.intp)
+                # Binary lifting finds the count of samples strictly below
+                # the threshold, equivalent to the original first hit.
+                for bit in range(len(H).bit_length() - 1, -1, -1):
+                    trial = jh + (1 << bit)
+                    sample = np.minimum(trial, len(H)) - 1
+                    np.copyto(jh, trial, where=H[sample, kh] < goals)
             prevH = np.zeros(kh.size, float)
             m0 = jh > 0
             if np.any(m0):
@@ -794,7 +892,7 @@ def simulate_replication(
     else:
         raise RuntimeError(f"Unknown prepared initiation-rate field kind: {I_kind!r}.")
 
-    # firing-factor gating (unchanged)
+    # Firing-factor gating
     use_factors = ffiring_nr is not None
     if use_factors:
         Amax = float(ffiring_nr)
@@ -825,127 +923,74 @@ def simulate_replication(
                 return np.inf
             return (1.0 / r) * np.log(denom / num)
 
-        def propagate_from_times(t):
-            if not perQ:
-                g = np.empty(n, float)
-                src = np.empty(n, np.int32)
-                g[0], src[0] = t[0], 0
-                for k in range(1, n):
-                    cand = g[k - 1] + _edge_forward(g[k - 1], k)
-                    if t[k] <= cand:
-                        g[k], src[k] = t[k], k
-                    else:
-                        g[k], src[k] = cand, src[k - 1]
-                for k in range(n - 2, -1, -1):
-                    cand = g[k + 1] + _edge_backward(g[k + 1], k)
-                    if cand < g[k]:
-                        g[k], src[k] = cand, src[k + 1]
-                return g, src
-            g = t.copy()
-            src = np.arange(n, dtype=np.int32)
-            visited = np.zeros(n, bool)
-            pq = [(g[i], i) for i in range(n) if np.isfinite(g[i])]
-            heapq.heapify(pq)
-            while pq:
-                time_u, u = heapq.heappop(pq)
-                if visited[u] or time_u > g[u]:
+        def schedule_with_releases(release_guess):
+            # With fork coupling there is no continuous recycling. Proposal
+            # times stay fixed and can be sorted once for all release passes.
+            adjusted = np.full(n, np.inf, float)
+            available = Amax
+            releases = []
+            for j, i in enumerate(proposals):
+                if j % 1024 == 0:
+                    check_cancelled()
+                when = t0[i]
+                while releases and releases[0] <= when:
+                    heapq.heappop(releases)
+                    available = min(Amax, available + cost)
+                if available < cost:
+                    if not releases:
+                        break
                     continue
-                visited[u] = True
-                v = (u + 1) % n
-                w = _edge_forward(time_u, v)
-                if np.isfinite(w):
-                    cand = time_u + w
-                    if cand < g[v]:
-                        g[v] = cand
-                        src[v] = src[u]
-                        heapq.heappush(pq, (cand, v))
-                v = (u - 1) % n
-                w = _edge_backward(time_u, v)
-                if np.isfinite(w):
-                    cand = time_u + w
-                    if cand < g[v]:
-                        g[v] = cand
-                        src[v] = src[u]
-                        heapq.heappush(pq, (cand, v))
-            return g, src
+                available -= cost
+                adjusted[i] = when
+                release = release_guess[i]
+                if when <= release < np.inf:
+                    heapq.heappush(releases, release)
+            return adjusted
 
-        def schedule_with_releases(t_base, release_guess):
-            t_adj = np.full(n, np.inf, float)
-            A = Amax
-            current_time = 0.0
-            cand_idx = np.flatnonzero(np.isfinite(t_base)).astype(np.int64, copy=False)
-            cand_heap = [(t_base[i], int(i)) for i in cand_idx]
-            heapq.heapify(cand_heap)
-            rel_heap = []
-            firedQ = np.zeros(n, bool)
-            while cand_heap or rel_heap:
-                next_cand_t = cand_heap[0][0] if cand_heap else np.inf
-                next_rel_t = rel_heap[0][0] if rel_heap else np.inf
-                if next_rel_t <= next_cand_t:
-                    te, add = heapq.heappop(rel_heap)
-                    if te > current_time:
-                        A = recover(A, te - current_time)
-                        current_time = te
-                    A = min(Amax, A + add)
-                    continue
-                ti, i = heapq.heappop(cand_heap)
-                if firedQ[i]:
-                    continue
-                if ti > current_time:
-                    A = recover(A, ti - current_time)
-                    current_time = ti
-                if A >= cost:
-                    A -= cost
-                    firedQ[i] = True
-                    t_adj[i] = current_time
-                    rt = release_guess[i]
-                    if np.isfinite(rt) and rt >= current_time:
-                        heapq.heappush(rel_heap, (rt, cost))
-                else:
-                    dtw = wait_time_to_cost(A)
-                    if not np.isfinite(dtw):
-                        firedQ[i] = True
-                        t_adj[i] = np.inf
-                        continue
-                    heapq.heappush(cand_heap, (current_time + dtw, i))
-            return t_adj
-
-        if not ffiring_forkQ:
+        if not ffiring_forkQ and r == 0.:
+            # A non-replenishing pool admits exactly the earliest proposals.
+            # Stable sorting preserves the heap's tie-break by site index.
             t = t0.copy()
-            heap_idx = np.flatnonzero(np.isfinite(t)).astype(np.int64, copy=False)
-            heap = [(t[i], int(i)) for i in heap_idx]
+            allowed = int(Amax / cost)
+            if allowed < n:
+                order = np.argsort(t0, kind="stable")
+                t[order[allowed:]] = np.inf
+        elif not ffiring_forkQ:
+            heap = [(value, i) for i, value in enumerate(memoryview(t0)) if math.isfinite(value)]
             heapq.heapify(heap)
-            done = np.zeros(n, bool)
             A = Amax
             current_time = 0.0
-            t_adj = t.copy()
+            t_adj = t0.copy()
+            attempts = 0
             while heap:
+                if attempts % 1024 == 0:
+                    check_cancelled()
+                attempts += 1
                 ti, i = heapq.heappop(heap)
-                if done[i]:
-                    continue
                 if ti > current_time:
                     A = recover(A, ti - current_time)
                     current_time = ti
                 if A >= cost:
                     A -= cost
-                    done[i] = True
                     t_adj[i] = current_time
                 else:
                     dtw = wait_time_to_cost(A)
                     if not np.isfinite(dtw):
                         t_adj[i] = np.inf
-                        done[i] = True
                         continue
                     current_time = current_time + dtw
                     A = recover(A, dtw)
                     heapq.heappush(heap, (current_time, i))
             t = t_adj
         else:
-            t = t0.copy()
+            order = np.argsort(t0, kind="stable")
+            proposals = order[np.isfinite(t0[order])]
             release_guess = np.full(n, np.inf, float)
-            t = schedule_with_releases(t0, release_guess)
+            t = schedule_with_releases(release_guess)
             for _ in range(3):
-                rep_time_tmp, src_tmp = propagate_from_times(t)
+                rep_time_tmp, src_tmp, _, _ = _propagate(
+                    t, _edge_forward, _edge_backward, perQ, edges=edges
+                )
                 if not perQ:
                     changes = np.flatnonzero(np.r_[True, src_tmp[1:] != src_tmp[:-1], True])
                     starts = changes[:-1]
@@ -956,94 +1001,25 @@ def simulate_replication(
                 else:
                     release_guess.fill(np.inf)
                     fired = np.flatnonzero((src_tmp == np.arange(n, dtype=np.int32)) & np.isfinite(t)).astype(np.int64, copy=False)
-                    for ori in fired:
-                        seg = np.flatnonzero(src_tmp == ori)
-                        if seg.size:
-                            release_guess[ori] = np.nanmax(rep_time_tmp[seg])
-                t_new = schedule_with_releases(t0, release_guess)
-                if np.allclose(np.nan_to_num(t_new, nan=np.inf, posinf=np.inf),
-                               np.nan_to_num(t, nan=np.inf, posinf=np.inf),
-                               rtol=0, atol=1e-12):
+                    last = np.full(n, -np.inf)
+                    np.maximum.at(last, src_tmp, rep_time_tmp)
+                    release_guess[fired] = last[fired]
+                t_new = schedule_with_releases(release_guess)
+                if np.allclose(t_new, t, rtol=0, atol=1e-12):
                     t = t_new
                     break
                 t = t_new
     else:
         t = t0
 
-    # propagation with prev
     check_cancelled()
-    fork_directionality = np.zeros(n, float)
-    if not perQ:
-        g = np.empty(n, float)
-        src = np.empty(n, np.int32)
-        prev = np.full(n, -1, np.int32)
-        g[0], src[0], prev[0] = t[0], 0, 0
-        for k in range(1, n):
-            if k % 1024 == 0:
-                check_cancelled()
-            cand = g[k - 1] + _edge_forward(g[k - 1], k)
-            if t[k] <= cand:
-                g[k], src[k], prev[k] = t[k], k, k
-            else:
-                g[k], src[k], prev[k] = cand, src[k - 1], k - 1
-        for k in range(n - 2, -1, -1):
-            if k % 1024 == 0:
-                check_cancelled()
-            cand = g[k + 1] + _edge_backward(g[k + 1], k)
-            if cand < g[k]:
-                g[k], src[k], prev[k] = cand, src[k + 1], k + 1
-    else:
-        g = t.copy()
-        src = np.arange(n, dtype=np.int32)
-        prev = np.arange(n, dtype=np.int32)
-        visited = np.zeros(n, bool)
-        pq = [(g[i], i) for i in range(n) if np.isfinite(g[i])]
-        heapq.heapify(pq)
-        propagation_steps = 0
-        while pq:
-            if propagation_steps % 1024 == 0:
-                check_cancelled()
-            propagation_steps += 1
-            time_u, u = heapq.heappop(pq)
-            if visited[u] or time_u > g[u]:
-                continue
-            visited[u] = True
-            v = (u + 1) % n
-            w = _edge_forward(time_u, v)
-            if np.isfinite(w):
-                cand = time_u + w
-                if cand < g[v]:
-                    g[v] = cand
-                    src[v] = src[u]
-                    prev[v] = u
-                    fork_directionality[v] = 1.0
-                    heapq.heappush(pq, (cand, v))
-                elif cand == g[v] and prev[v] != v and fork_directionality[v] < 0:
-                    # Opposing fronts meet exactly at this bin. Their net
-                    # direction is zero, independent of heap/index ordering.
-                    fork_directionality[v] = 0.0
-            v = (u - 1) % n
-            w = _edge_backward(time_u, v)
-            if np.isfinite(w):
-                cand = time_u + w
-                if cand < g[v]:
-                    g[v] = cand
-                    src[v] = src[u]
-                    prev[v] = u
-                    fork_directionality[v] = -1.0
-                    heapq.heappush(pq, (cand, v))
-                elif cand == g[v] and prev[v] != v and fork_directionality[v] > 0:
-                    fork_directionality[v] = 0.0
+    g, src, prev, fork_directionality = _propagate(t, _edge_forward, _edge_backward, perQ, edges=edges)
 
     idx = np.arange(n, dtype=np.int32)
     fired_mask = (src == idx) & np.isfinite(t)
     if max_rep_time is not None:
         fired_mask &= t <= max_rep_time
     fired_idx = np.flatnonzero(fired_mask).astype(np.int64, copy=False)
-
-    if not perQ:
-        fork_directionality[prev == (idx - 1)] = 1.0
-        fork_directionality[prev == (idx + 1)] = -1.0
 
     fired_times_min = t[fired_idx]
     fired_pos_kb = fired_idx.astype(float) * resolution_space
@@ -1091,6 +1067,9 @@ def simulate_replication(
             if fork_speed_std > 0 and v_kind in {"scalar", "x"}:
                 inverse = inverse_forward if direction == 1 else inverse_backward
                 moving_time = resolution_space * inverse[destinations]
+            elif fork_speed_std > 0 and save_times:
+                durations = forward_times if direction == 1 else backward_times
+                moving_time = durations[destinations]
             elif fork_speed_std > 0:
                 samples = forward_samples if direction == 1 else backward_samples
                 # These crossings were already visited by propagation. Reuse
@@ -1168,10 +1147,9 @@ def simulate_replication(
                     labels = src[starts].astype(np.int64, copy=False)
                     release[labels] = np.maximum(replication_time_min[starts], replication_time_min[ends])
                 else:
-                    for ori in fired_idx:
-                        seg = np.flatnonzero(src == ori)
-                        if seg.size:
-                            release[ori] = np.nanmax(replication_time_min[seg])
+                    last = np.full(n, -np.inf)
+                    np.maximum.at(last, src, replication_time_min)
+                    release[fired_idx] = last[fired_idx]
 
                 fire_events = np.sort(fired_times_min[np.isfinite(fired_times_min)])
                 rel_events = np.sort(release[fired_idx][np.isfinite(release[fired_idx])])
@@ -1564,7 +1542,6 @@ def rsim(
     fire_counts = np.zeros(n, dtype=np.int64)
 
     sum_fdir = np.zeros(n, dtype=float)
-    count_fdir = np.zeros(n, dtype=np.int64)
 
     need_time_grid = time_statsQ or time_stats_xtQ
     if need_time_grid:
@@ -1621,7 +1598,8 @@ def rsim(
             )
             return array
 
-        # store sums as float32 (you can change to uint16 if sim_number <= 65535)
+        # Store counts as float32. Each interval adds at its first observed
+        # sample and subtracts at its first omitted sample.
         sum_replicated_fraction_xt = _mm("sum_replicated_fraction_xt", (m, n), np.float32)
         sum_initiation_events_xt = _mm("sum_initiation_events_xt", (m, n), np.float32)
         sum_coalescence_events_xt = _mm("sum_coalescence_events_xt", (m, n), np.float32)
@@ -1634,7 +1612,6 @@ def rsim(
         sum_coalescence_events_xt[:] = 0.0
         sum_right_moving_fork_density_xt[:] = 0.0
         sum_left_moving_fork_density_xt[:] = 0.0
-        sum_fork_density_xt[:] = 0.0
 
     else:
         sum_replicated_fraction_xt = None
@@ -1662,10 +1639,8 @@ def rsim(
             firing_values * resolution_time,
         )
     elif firing_kind == "xt":
-        firing_cumulative_hazard = np.cumsum(
-            firing_values * resolution_time,
-            axis=0,
-        )
+        firing_cumulative_hazard = np.multiply(firing_values, resolution_time, order="C")
+        np.cumsum(firing_cumulative_hazard, axis=0, out=firing_cumulative_hazard)
     else:
         firing_cumulative_hazard = None
 
@@ -1736,15 +1711,15 @@ def rsim(
         nr_oris[i - 1] = int(fired_idx.size)
 
         finite_mask = np.isfinite(rep_time)
-        next_counts = count_rep_time[finite_mask] + 1
-        delta = rep_time[finite_mask] - running_mean_rep_time[finite_mask]
-        next_means = running_mean_rep_time[finite_mask] + delta / next_counts
-        m2_rep_time[finite_mask] += delta * (
-            rep_time[finite_mask] - next_means
-        )
-        running_mean_rep_time[finite_mask] = next_means
-        sum_rep_time[finite_mask] += rep_time[finite_mask]
-        count_rep_time[finite_mask] = next_counts
+        valid = slice(None) if np.all(finite_mask) else finite_mask
+        next_counts = count_rep_time[valid] + 1
+        observed = rep_time[valid]
+        delta = observed - running_mean_rep_time[valid]
+        next_means = running_mean_rep_time[valid] + delta / next_counts
+        m2_rep_time[valid] += delta * (observed - next_means)
+        running_mean_rep_time[valid] = next_means
+        sum_rep_time[valid] += observed
+        count_rep_time[valid] = next_counts
 
         fired_count = int(fired_idx.size)
         realization_iod_count = (
@@ -1772,17 +1747,16 @@ def rsim(
         if fired_idx.size:
             fire_counts[fired_idx] += 1
 
-        sum_fdir[finite_mask] += fdir[finite_mask]
-        count_fdir[finite_mask] += 1
+        sum_fdir[valid] += fdir[valid]
 
         # --- 1D replicated-fraction time series (RAM) ---
         if time_grid is not None:
             assert sum_replicated_fraction is not None
-            rep_sorted = np.sort(rep_time[finite_mask])
-            if rep_sorted.size:
-                sum_replicated_fraction += (
-                    np.searchsorted(rep_sorted, time_grid, side="right") / float(n)
-                )
+            arrival_bins = np.searchsorted(time_grid, rep_time, side="left")
+            # Values beyond the last grid sample (including infinity) land
+            # in the overflow bucket, and never enter the running fraction.
+            hits = np.bincount(arrival_bins, minlength=len(time_grid) + 1)
+            sum_replicated_fraction += np.cumsum(hits[:-1]) / float(n)
 
         # --- 1D time series accumulate (RAM) ---
         if time_statsQ and time_stats is not None:
@@ -1821,13 +1795,13 @@ def rsim(
             assert sum_left_moving_fork_density_xt is not None
             t_max_grid = float(time_grid[-1])
 
-            # (a) replicated fraction in (t,x)
-            for x0 in range(0, n, dens_block_n):
-                x1 = min(n, x0 + dens_block_n)
-                blk = (rep_time[x0:x1][None, :] <= time_grid[:, None])
-                sum_replicated_fraction_xt[:, x0:x1] += blk.astype(np.float32)
+            # Store changes at first arrival, then integrate once across
+            # time after all replicates. Each destination occurs only once
+            # per direction and replicate, so advanced indexing is safe.
+            reached = np.flatnonzero(arrival_bins < len(time_grid))
+            sum_replicated_fraction_xt[arrival_bins[reached], reached] += 1.
 
-            # (b) initiation events: sparse binning
+            # Initiation events: sparse binning
             tf = fired_times
             ok = np.isfinite(tf) & (tf <= t_max_grid) & (tf <= (max_rep_time if max_rep_time is not None else np.inf))
             if np.any(ok):
@@ -1835,29 +1809,19 @@ def rsim(
                 bins = np.searchsorted(time_grid, tf[ok], side="left").astype(np.int64, copy=False)
                 np.add.at(sum_initiation_events_xt, (bins, cols), 1.0)
 
-            # (c) coalescence events: sparse binning on boundaries
-            if not perQ:
-                boundary_k = (np.flatnonzero(src[1:] != src[:-1]) + 1).astype(np.int64, copy=False)
-                if boundary_k.size:
-                    km1 = boundary_k - 1
-                    t_meet = np.maximum(rep_time[km1], rep_time[boundary_k])
-                    okm = np.isfinite(t_meet) & (t_meet <= t_max_grid)
-                    if np.any(okm):
-                        bins = np.searchsorted(time_grid, t_meet[okm], side="left").astype(np.int64, copy=False)
-                        cols = boundary_k[okm].astype(np.int64, copy=False)
-                        np.add.at(sum_coalescence_events_xt, (bins, cols), 1.0)
+            # The periodic event convention assigns the boundary to the
+            # previous site, including a potential join across the seam.
+            if perQ:
+                boundary = np.flatnonzero(np.roll(src, -1) != src)
             else:
-                boundary_k = np.flatnonzero(src[np.r_[1:n, 0]] != src).astype(np.int64, copy=False)
-                if boundary_k.size:
-                    km1 = (boundary_k - 1) % n
-                    t_meet = np.maximum(rep_time[km1], rep_time[boundary_k])
-                    okm = np.isfinite(t_meet) & (t_meet <= t_max_grid)
-                    if np.any(okm):
-                        bins = np.searchsorted(time_grid, t_meet[okm], side="left").astype(np.int64, copy=False)
-                        cols = boundary_k[okm].astype(np.int64, copy=False)
-                        np.add.at(sum_coalescence_events_xt, (bins, cols), 1.0)
+                boundary = np.flatnonzero(src[1:] != src[:-1]) + 1
+            if boundary.size:
+                meeting = np.maximum(rep_time[boundary - 1], rep_time[boundary])
+                observed_meeting = np.isfinite(meeting) & (meeting <= t_max_grid)
+                bins = np.searchsorted(time_grid, meeting[observed_meeting], side="left")
+                sum_coalescence_events_xt[bins, boundary[observed_meeting]] += 1.
 
-            # (d) Directional densities use the same head lifetimes as the
+            # Directional densities use the same head lifetimes as the
             # 1D counts, including pauses and unfinished terminal crossings.
             observation_stop = (len(time_grid) if max_rep_time is None else
                                 int(np.searchsorted(time_grid, max_rep_time, side="right")))
@@ -1866,10 +1830,10 @@ def rsim(
                 j1 = np.minimum(np.searchsorted(time_grid, ends, side="left"), observation_stop)
                 target = (sum_right_moving_fork_density_xt if direction == 1 else
                           sum_left_moving_fork_density_xt)
-                for kk in np.flatnonzero(j1 > j0):
-                    if kk % 1024 == 0:
-                        check_cancelled()
-                    target[j0[kk]:j1[kk], positions[kk]] += 1.
+                present = j1 > j0
+                target[j0[present], positions[present]] += 1.
+                ended = present & (j1 < len(time_grid))
+                target[j1[ended], positions[ended]] -= 1.
 
         report_measured_work(i / sim_number)
         if verbose and (i % print_every == 0 or i == sim_number):
@@ -1896,8 +1860,8 @@ def rsim(
     )
 
     fork_directionality = np.full(n, np.nan, float)
-    fd_ok = count_fdir > 0
-    fork_directionality[fd_ok] = sum_fdir[fd_ok] / count_fdir[fd_ok].astype(float)
+    # Direction and timing use the same finite observations.
+    fork_directionality[nonzero] = sum_fdir[nonzero] / count_rep_time[nonzero]
 
     efficiencies = fire_counts.astype(float) / float(sim_number)
 
@@ -1939,6 +1903,11 @@ def rsim(
         post_blocks = (n + dens_block_n - 1) // dens_block_n
         for j, x0 in enumerate(range(0, n, dens_block_n), start=1):
             x1 = min(n, x0 + dens_block_n)
+            check_cancelled()
+            for counts in (sum_replicated_fraction_xt, sum_right_moving_fork_density_xt,
+                           sum_left_moving_fork_density_xt):
+                block = counts[:, x0:x1]
+                np.cumsum(block, axis=0, out=block)
             sum_replicated_fraction_xt[:, x0:x1] /= float(sim_number)
             sum_initiation_events_xt[:, x0:x1] /= float(sim_number)
             sum_coalescence_events_xt[:, x0:x1] /= float(sim_number)

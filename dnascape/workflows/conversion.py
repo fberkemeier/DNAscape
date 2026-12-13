@@ -10,14 +10,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 import numpy as np
-import pandas as pd
 
 from dnascape._resources import checkpoint, ensure_capacity, hosted, hosted_operation
-from dnascape.io import inspect_genomic_track, rdata, rload, rsave, rtrack
 from dnascape.workflows.bigwig import inspect_bigwig, read_bigwig_bins
 from dnascape.workflows.export_settings import (
     DATA_FILE_FORMAT_OPTIONS,
@@ -44,6 +42,24 @@ from dnascape.workflows.uploads import (
     UploadInspection,
     materialize_upload,
 )
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def rdata(*args: Any, **kwargs: Any) -> Any:
+    """Load the table backend only when a conversion needs it."""
+    from dnascape.io import rdata as convert
+
+    return convert(*args, **kwargs)
+
+
+def rtrack(*args: Any, **kwargs: Any) -> Any:
+    """Defer importing the track reader until a genomic track is requested."""
+    from dnascape.io import rtrack as read_track
+
+    return read_track(*args, **kwargs)
+
 
 # Public UI order: interoperable text first, NumPy-specific formats last.
 DATA_EXPORT_FORMATS: tuple[tuple[str, str], ...] = tuple(
@@ -881,6 +897,8 @@ def _preview(
 ) -> DataPreview | None:
     """Build a bounded display series without retaining prepared full arrays."""
 
+    import pandas as pd
+
     value_label = labels[0] if labels else "value"
     x_values: np.ndarray | None = None
     x_label = "Index"
@@ -1014,6 +1032,8 @@ def extract_values(
 ) -> np.ndarray:
     """Materialize one bounded numeric selection as a read-only array."""
 
+    import pandas as pd
+
     _check_cancelled(cancel)
     if inspection.source_format in {"bigwig", "bedgraph"}:
         raise ValueError("Use prepare_data with genomic region settings for track values.")
@@ -1061,6 +1081,8 @@ def inspect_track(
     cancel: _CancelChecker | None = None,
 ) -> TrackInspection:
     """Read bounded chromosome metadata from one retained genomic track."""
+
+    from dnascape.io import inspect_genomic_track
 
     _check_cancelled(cancel)
     if inspection.source_format not in {"bigwig", "bedgraph"}:
@@ -1115,6 +1137,8 @@ def inspect_track(
 
 
 def _repliseq_table(inspection: UploadInspection, *, coordinates_only: bool = False) -> pd.DataFrame:
+    import pandas as pd
+
     ensure_capacity(len(inspection.content) * 12, "Reading the Repli-seq matrix")
     if inspection.source_layout != "geo_repliseq":
         raise ValueError("Choose a GEO Repli-seq matrix containing S1–S16.")
@@ -1413,6 +1437,8 @@ def _fill_missing(series: pd.Series, policy: str, fill_value: float = 0.0) -> pd
 def _polish_series(series: pd.Series, request: DataConversionRequest) -> pd.Series:
     """Threshold, smooth and scale one ordered profile without dropping samples."""
 
+    import pandas as pd
+
     series = pd.Series(series, index=series.index, dtype=float, copy=True)
     if request.threshold_enabled:
         outside = pd.Series(False, index=series.index, dtype=bool)
@@ -1499,6 +1525,8 @@ def _postprocess_profile_values(
 ) -> np.ndarray:
     """Polish an x/t/xt DNAscape profile while preserving its exact shape."""
 
+    import pandas as pd
+
     _check_cancelled(cancel)
     if request.missing_policy in {"ignore", "interpolate"} and not _polishing_active(
         smooth_window=request.smooth_window,
@@ -1543,6 +1571,8 @@ def _postprocess_track_table(
     request: DataConversionRequest,
     cancel: _CancelChecker | None = None,
 ) -> pd.DataFrame:
+    import pandas as pd
+
     _check_cancelled(cancel)
     result = table.copy()
     series = pd.Series(
@@ -1690,6 +1720,8 @@ def _processed_profile(
     cancel: _CancelChecker | None = None,
     filter_preview: list[FilterSelection | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    import pandas as pd
+
     _check_cancelled(cancel)
     values = np.asarray(raw_values, dtype=float).reshape(-1)
     if values.size != item.bins:
@@ -1833,6 +1865,8 @@ def _prepare_bedgraph(
     cancel: _CancelChecker | None = None,
     filter_preview: list[FilterSelection | None] | None = None,
 ) -> PreparedData:
+    import pandas as pd
+
     _check_cancelled(cancel)
     profiles: dict[str, np.ndarray] = {}
     coordinates: dict[str, np.ndarray] = {}
@@ -2039,6 +2073,10 @@ def _table_source(
     cancel: _CancelChecker | None = None,
 ) -> tuple[Any, str]:
     """Fill signal columns while retaining table labels and genomic coordinates."""
+
+    import pandas as pd
+
+    from dnascape.io import rload
 
     source = _write_source(directory, request.inspection, cancel)
     if request.missing_policy == "ignore" or not request.inspection.missing_count:
@@ -2280,6 +2318,10 @@ def _convert_track(
     cancel: _CancelChecker | None = None,
     filter_preview: list[FilterSelection | None] | None = None,
 ) -> tuple[PreparedData, bytes]:
+    import pandas as pd
+
+    from dnascape.io import rsave
+
     callback = _progress_callback(progress)
     _check_cancelled(cancel)
     _emit_track_progress(callback, request, "load", "start", 0.0)

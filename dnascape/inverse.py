@@ -11,9 +11,8 @@ from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
-from scipy.optimize import OptimizeResult, least_squares
 
-from .mapping import _interp_time_rows
+from .mapping import _compact_space_time_field
 from .utils import (
     _fit_progress_enabled, _report_progress, check_cancelled, etaferr,
     initial_prediction, measured_work, report_measured_work,
@@ -233,30 +232,6 @@ def _mean_field_timing(
     return timing, dtiming, f
 
 
-def _compact_space_time_field(field, n_time, n, t, resolution_time, name, positive=False):
-    """Validate varying coordinates once, then expose the full field as a view."""
-    values = np.asarray(field, dtype=float)
-    if values.size == 1:
-        base = values.reshape(1, 1).copy()
-    elif values.ndim == 1 and values.size == n:
-        base = values.reshape(1, n).copy()
-    elif values.ndim == 2 and values.shape[0] == 1 and values.shape[1] > 1:
-        base = _interp_time_rows(values.reshape(-1, 1), t, resolution_time)
-    elif values.ndim == 2 and values.shape == (n, 1):
-        base = values.reshape(1, n).copy()
-    elif values.ndim == 2 and values.shape[0] == n:
-        base = _interp_time_rows(values.T, t, resolution_time)
-    else:
-        raise ValueError(
-            f"{name} must be scalar, x-dependent, time-dependent, or space-time dependent."
-        )
-    if np.any(~np.isfinite(base)) or np.any(base < 0):
-        raise ValueError(f"{name} must contain finite values >= 0.")
-    if positive and np.any(base <= 0):
-        raise ValueError(f"{name} must contain finite positive values.")
-    return np.broadcast_to(base, (n_time, n))
-
-
 def _make_field(
     form, fixed, initial, bounds, n, t, resolution_time, spatial_knots, temporal_knots, offset, name,
     *, periodic=False,
@@ -324,6 +299,8 @@ def fit_timing_fork_speed(
     Periodic fits use equally spaced circular spatial knots and the same
     smoothness penalty across every neighbouring knot, including the join.
     """
+    from scipy.optimize import OptimizeResult, least_squares
+
     if initiation_rate is None:
         raise ValueError("Initiation rate must be supplied when fitting fork speed.")
     if _form(speed_form) == "time" and not np.any(np.asarray(initiation_rate, dtype=float) > 0):

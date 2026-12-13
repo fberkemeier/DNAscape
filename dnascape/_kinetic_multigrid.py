@@ -6,6 +6,57 @@ import time
 import numpy as np
 
 
+def _rebin_profiles(a, edges, *, harmonic=False):
+    """Integrate all columns over the same bins with bounded scratch space.
+
+    Prefix sums and partial endpoint cells use the same order of operations as
+    np.interp on unit-spaced prefix knots. Chunk by row, carrying the previous
+    cumulative sum rather than allocating a second chromosome-sized matrix.
+    """
+    n = a.shape[0]
+    columns = a.reshape(n, -1)
+    width = columns.shape[1]
+    if width == 1:
+        values = columns[:, 0]
+        prefix = np.empty(n + 1)
+        prefix[0] = 0.
+        np.cumsum(1. / values if harmonic else values, out=prefix[1:])
+        knots = np.interp(edges, np.arange(n + 1), prefix)
+        reduced = np.diff(knots) / np.diff(edges)
+        return (1. / reduced if harmonic else reduced).reshape((len(reduced),) + a.shape[1:])
+    result = np.empty((len(edges) - 1, width))
+    base = edges.astype(np.intp)
+    fractions = edges - base
+    # Keep complete output bins in each block, including the partial final
+    # source cell. Its prefix must be repeated as the next block's first knot.
+    stride = max(1, min(len(result), 262144 // width))
+    previous = np.zeros(width)
+    spans = np.diff(edges)
+    from .utils import check_cancelled
+    for start in range(0, len(result), stride):
+        check_cancelled()
+        stop = min(len(result), start + stride)
+        left, right = base[start], min(n, base[stop] + int(fractions[stop] != 0.))
+        prefix = np.empty((right - left + 1, width))
+        prefix[0] = previous
+        if harmonic:
+            np.divide(1., columns[left:right], out=prefix[1:])
+        else:
+            prefix[1:] = columns[left:right]
+        np.cumsum(prefix, axis=0, out=prefix)
+        previous = prefix[base[stop] - left].copy()
+        indices = base[start:stop + 1] - left
+        knots = prefix[indices]
+        partial = np.flatnonzero(fractions[start:stop + 1])
+        if partial.size:
+            knots[partial] += fractions[start + partial, None] * (prefix[indices[partial] + 1] - knots[partial])
+        np.subtract(knots[1:], knots[:-1], out=result[start:stop])
+        result[start:stop] /= spans[start:stop, None]
+    if harmonic:
+        np.divide(1., result, out=result)
+    return result.reshape((len(result),) + a.shape[1:])
+
+
 def adaptive_fit(observed, supplied, options):
     from ._kinetic_fit import _FORMS, _integer, _schedule, fit_kinetic
 
@@ -38,14 +89,7 @@ def adaptive_fit(observed, supplied, options):
         a = np.asarray(values, dtype=float)
         if a.size == 1 or a.shape[0] != n:
             return values
-        if harmonic:
-            a = 1.0 / a
-        flat = a.reshape(n, -1)
-        prefix = np.vstack((np.zeros(flat.shape[1]), np.cumsum(flat, axis=0)))
-        columns = [np.interp(edges, np.arange(n + 1), column) for column in prefix.T]
-        reduced = np.diff(np.asarray(columns).T, axis=0) / np.diff(edges)[:, None]
-        reduced = reduced.reshape((coarse_n,) + a.shape[1:])
-        return 1.0 / reduced if harmonic else reduced
+        return _rebin_profiles(a, edges, harmonic=harmonic)
 
     accepted = set(inspect.signature(fit_kinetic).parameters) - {
         "observed",

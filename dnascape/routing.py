@@ -26,7 +26,6 @@ from .mapping import (
     map_coalescence_events_profile,
     map_coalescence_events_xt,
     map_directionality_timing,
-    map_firing_timing,
     map_fork_densities_directionality,
     map_initiation_events,
     map_initiation_events_profile,
@@ -625,7 +624,7 @@ class MappingSpec:
 
 _RSIM_OPTION_NAMES = tuple(
     name for name in inspect.signature(rsim).parameters
-    if name not in {"ori_rate", "initiation_rate", "initiation_rate"}
+    if name not in {"ori_rate", "initiation_rate"}
 )
 _RSIM_ASSUMPTION_NAMES = tuple(
     name for name in _RSIM_OPTION_NAMES
@@ -1110,14 +1109,20 @@ def map_firing_and_speed_to_fork_densities_xt(source, **kwargs):
     return result
 
 
+def _single_fork_density(source, key, options):
+    from ._event_densities import kinetic_event_densities
+
+    fields = kinetic_event_densities(source["initiation_rate"], source["fork_speed"],
+        outputs=(key,), **_options(options, _OBSERVABLE_OPTIONS))
+    return _SimulationFeatureArray(fields[key], {"time_grid": fields["time_grid"]})
+
+
 def map_firing_and_speed_to_right_fork_density_xt(source, **kwargs):
-    fields = map_firing_and_speed_to_fork_densities_xt(source, **kwargs)
-    return _SimulationFeatureArray(fields["right_fork_density_xt"], {"time_grid": fields["time_grid"]})
+    return _single_fork_density(source, "right_fork_density_xt", kwargs)
 
 
 def map_firing_and_speed_to_left_fork_density_xt(source, **kwargs):
-    fields = map_firing_and_speed_to_fork_densities_xt(source, **kwargs)
-    return _SimulationFeatureArray(fields["left_fork_density_xt"], {"time_grid": fields["time_grid"]})
+    return _single_fork_density(source, "left_fork_density_xt", kwargs)
 
 
 def map_fork_density_bundle_to_directionality(fork_densities, **kwargs):
@@ -1358,7 +1363,7 @@ def map_firing_and_speed_to_directionality(source, **kwargs):
     the timing-gradient identity before time integration. A static velocity
     uses the existing timing-to-directionality route directly.
     """
-    from .mapping import _expand_space_time_field, _field_time_length, _resolve_n_bins_from_fields
+    from .mapping import _field_time_length, _resolve_n_bins_from_fields
     options = _options(kwargs, _FORWARD_TIMING_OPTIONS)
     dx = _rmap_spatial_resolution(options)
     firing, speed = source["initiation_rate"], source["fork_speed"]
@@ -1369,23 +1374,11 @@ def map_firing_and_speed_to_directionality(source, **kwargs):
         result = map_timing_directionality(timing, speed, resolution=dx,
             perQ=bool(options.get("perQ", False)), T0=kwargs.get("T0"), smoothw=kwargs.get("smoothw"))
         return _SimulationFeatureArray(result, {**getattr(timing, "_rmap_info", {}), "method": "deterministic"})
-    from ._forward_mapping import fraction_field, timing_from_fraction
+    from ._forward_mapping import fraction_field, temporal_directionality
     clock, fraction = fraction_field(firing, speed, _complete=True,
                                      **_options(options, _REPLICATED_FRACTION_OPTIONS))
-    timing_from_fraction(clock, fraction, require_complete=True)
-    survival = 1. - fraction
-    native_time = options.get("time_grid")
-    sampled_speed = np.asarray(speed, dtype=float)
-    if (native_time is not None and sampled_speed.ndim == 2
-            and sampled_speed.shape[1] == len(native_time)):
-        sampled_speed = np.stack([np.interp(clock, native_time, row) for row in sampled_speed])
-    velocity = _expand_space_time_field(sampled_speed, len(clock), n, clock,
-        options.get("resolution_time", 5.), "fork_speed", positive=True).T
-    difference = survival - np.roll(survival, 1, axis=0)
-    edge_velocity = .5 * (velocity + np.roll(velocity, 1, axis=0))
-    if not options.get("perQ", False):
-        difference[0] = 0.
-    result = np.trapezoid(edge_velocity * difference, clock, axis=1) / dx
+    result = temporal_directionality(clock, fraction, speed, dx, options.get("resolution_time", 5.),
+                                      options.get("time_grid"), bool(options.get("perQ", False)))
     result = np.clip(smoothf(result, kwargs.get("smoothw"), perQ=bool(options.get("perQ", False))), -1., 1.)
     return _SimulationFeatureArray(result, {"time_grid": clock, "method": "deterministic"})
 
@@ -3057,9 +3050,10 @@ class DataTypeMapper:
             for key in sorted(groups, key=lambda item: (item[0], item[1]))
         )
 
-    def targets(self, target=None, source=None, implemented=None):
+    def targets(self, target=None, source=None, implemented=None, *, as_records=False):
         """Return a compact catalogue of mapping targets.
 
+        Set ``as_records=True`` for plain records without constructing a table.
         By default the table shows implemented core mapping targets. Use
         ``requirements`` for the source data and assumptions needed for a
         specific target. Parameters can narrow or expand the catalogue, e.g.
@@ -3091,7 +3085,7 @@ class DataTypeMapper:
                     "description": self._target_description(target_name),
                 }
             )
-        return self._table(records, columns)
+        return records if as_records else self._table(records, columns)
 
     def available(self, target=None, source=None, implemented=None):
         """Backward-compatible alias for ``rmap.targets()``."""

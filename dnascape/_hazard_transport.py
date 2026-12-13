@@ -196,6 +196,8 @@ class FastTransportHazard(HazardOperator):
         # Positive travel coordinates cross even a steep slow/fast spatial
         # interface without a CFL restriction. Only large temporal changes
         # need an extra midpoint stage.
+        if isinstance(self.speed, np.ndarray) and self.speed.strides[0] == 0:
+            return np.ones(len(self.t) - 1, dtype=int)
         speed = self.speed[:, :1] if self.uniform_speed else self.speed
         change = np.max(
             np.abs(speed[1:] - speed[:-1]) / (speed[1:] + speed[:-1]), axis=1
@@ -220,6 +222,11 @@ class FastTransportHazard(HazardOperator):
         return cached
 
     def _departure(self, k, dt, high, count, q, direction, *, with_derivative=True):
+        # A broadcast spatial speed has identical characteristics at every
+        # time. The pullback still accumulates the gradient on the actual row.
+        stationary = isinstance(self.speed, np.ndarray) and self.speed.strides[0] == 0
+        if stationary:
+            k = 1
         key = ("travel", k, dt, high, count, q, direction)
         weight = high - 0.5 * (1.0 - q) / count
         # A position is enough to reconstruct the inverse-coordinate
@@ -259,6 +266,12 @@ class FastTransportHazard(HazardOperator):
             # speed derivative. This fits substantially more fixed geometry
             # into the same bounded cache when estimating initiation.
             return self._cache_kinematics(key, (position, None))
+        # Build a shared inverse-coordinate derivative only when the cache
+        # can keep the full record. Otherwise retain just the positions.
+        if (stationary and not with_derivative and
+                self._geometry_bytes + 2048 + (8 if self.periodic else 7) * position.nbytes <= self._CACHE_BYTES):
+            remember(key, (position, self._departure_record(position, k, weight)))
+            return position, None
         remember(key, (position, None))
         if not with_derivative:
             return position, None

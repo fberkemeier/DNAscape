@@ -3,9 +3,42 @@
 import numpy as np
 
 from .mapping import (
-    _field_time_length, _resolve_n_bins_from_fields, map_replicated_fraction_xt,
+    _compact_space_time_field, _field_time_length, _resolve_n_bins_from_fields,
+    map_replicated_fraction_xt,
 )
 from .utils import check_cancelled
+
+
+def _sample_rows(raw, source_clock, clock):
+    """Extend sampled profiles by holding their endpoints, in bounded blocks."""
+    from ._forward_fraction import DENSE_FRACTION_VALUES, WORK_VALUES
+    from ._resources import hosted
+
+    if np.array_equal(clock, source_clock):
+        return raw
+    shape = (len(raw), len(clock))
+    if not hosted() and raw.shape[0] * len(clock) > DENSE_FRACTION_VALUES:
+        from ._kinetic_tiled import disk_array
+        result = disk_array(shape)
+    else:
+        result = np.empty(shape)
+    # The completed integration grid normally only adds a tail and possibly t=0.
+    offset = int(clock[0] < source_clock[0])
+    common = min(len(clock) - offset, len(source_clock))
+    aligned = np.array_equal(clock[offset:offset + common], source_clock[:common])
+    block = max(1, WORK_VALUES // len(clock))
+    for start in range(0, len(raw), block):
+        check_cancelled()
+        rows = raw[start:start + block]
+        out = result[start:start + block]
+        if aligned:
+            out[:, :offset] = rows[:, :1]
+            out[:, offset:offset + common] = rows[:, :common]
+            out[:, offset + common:] = rows[:, -1:]
+        else:
+            for row, target in zip(rows, out):
+                target[:] = np.interp(clock, source_clock, row)
+    return result
 
 
 def fraction_field(firing, speed, **options):
@@ -92,19 +125,7 @@ def fraction_field(firing, speed, **options):
         source_clock = (native_clock if native_clock is not None and raw.shape[1] == native_clock.size else
                         (0.0 if native_clock is None else native_clock[0])
                         + np.arange(raw.shape[1], dtype=float) * dt)
-        if np.array_equal(clock, source_clock):
-            return values
-        from ._forward_fraction import DENSE_FRACTION_VALUES, WORK_VALUES
-        if not hosted() and raw.shape[0] * len(clock) > DENSE_FRACTION_VALUES:
-            from ._kinetic_tiled import disk_array
-            resampled = disk_array((raw.shape[0], len(clock)))
-            block = max(1, WORK_VALUES // len(clock))
-            for start in range(0, len(raw), block):
-                check_cancelled()
-                resampled[start:start + block] = np.stack([
-                    np.interp(clock, source_clock, row) for row in raw[start:start + block]])
-            return resampled
-        return np.stack([np.interp(clock, source_clock, row) for row in raw])
+        return _sample_rows(raw, source_clock, clock)
 
     while True:
         check_cancelled()
@@ -125,6 +146,7 @@ def fraction_field(firing, speed, **options):
             crossing = max(n * dx / float(np.min(speed)), dt)
             if not np.any(last_rate) and clock[-1] >= support_end + crossing:
                 return clock, field
+        del field
         end = max(2. * float(clock[-1]), float(clock[-1]) + dt)
         extension_count = (end + .01 * dt - (float(clock[-1]) + dt)) / dt
         available = time_limit - clock.size
@@ -135,17 +157,65 @@ def fraction_field(firing, speed, **options):
 
 
 def timing_from_fraction(clock, fraction, *, require_complete=True):
-    from ._forward_fraction import DENSE_FRACTION_VALUES, WORK_VALUES
-    if np.asarray(fraction).size > DENSE_FRACTION_VALUES:
-        if require_complete and np.max(1. - fraction[:, -1]) > 1e-7:
-            raise ValueError("The firing profile leaves an unreplicated fraction; finite mean timing cannot be determined.")
-        timing = np.empty(len(fraction))
-        block = max(1, WORK_VALUES // len(clock))
-        for start in range(0, len(fraction), block):
-            check_cancelled()
-            timing[start:start + block] = np.trapezoid(1. - fraction[start:start + block], clock, axis=1)
-        return timing
-    survival = 1. - np.asarray(fraction)
-    if require_complete and np.max(survival[:, -1]) > 1e-7:
+    from ._forward_fraction import WORK_VALUES
+
+    fraction = np.asarray(fraction)
+    if require_complete:
+        _check_complete(fraction)
+    weights = _trapezoid_weights(clock)
+    timing = np.empty(len(fraction))
+    block = max(1, WORK_VALUES // len(clock))
+    for start in range(0, len(fraction), block):
+        check_cancelled()
+        survival = 1. - fraction[start:start + block]
+        timing[start:start + block] = np.einsum("xt,t->x", survival, weights)
+    return timing
+
+
+def _check_complete(fraction):
+    if np.max(1. - fraction[:, -1]) > 1e-7:
         raise ValueError("The firing profile leaves an unreplicated fraction; finite mean timing cannot be determined.")
-    return np.trapezoid(survival, clock, axis=1)
+
+
+def _trapezoid_weights(clock):
+    # Reuse the same quadrature weights across all positions, including on
+    # irregular time grids. Integrate survival directly to retain small tails.
+    half = .5 * np.diff(clock)
+    weights = np.zeros(len(clock))
+    weights[:-1] = half
+    weights[1:] += half
+    return weights
+
+
+def temporal_directionality(clock, fraction, speed, dx, dt, native_time, periodic):
+    """Integrate the velocity-weighted survival gradient with one halo row."""
+    from ._forward_fraction import WORK_VALUES
+
+    _check_complete(fraction)
+    weights = _trapezoid_weights(clock)
+    n, nt = fraction.shape
+    speed = np.asarray(speed, dtype=float)
+
+    def velocity(rows):
+        if native_time is not None and rows.shape[1] == len(native_time):
+            return _sample_rows(rows, native_time, clock)
+        return _compact_space_time_field(rows, nt, len(rows), clock, dt, "fork_speed", positive=True).T
+
+    if len(speed) == 1:
+        weights *= velocity(speed)[0]
+    result = np.empty(n)
+    block = max(1, WORK_VALUES // nt)
+    for start in range(0, n, block):
+        check_cancelled()
+        stop = min(start + block, n)
+        # The first edge joins the last and first sites on a circle.
+        region = slice(start - 1, stop) if start else np.arange(-1, stop)
+        survival = 1. - fraction[region]
+        gradient = np.diff(survival, axis=0)
+        if len(speed) > 1:
+            v = velocity(speed[region])
+            gradient *= .5 * (v[1:] + v[:-1])
+        result[start:stop] = np.einsum("xt,t->x", gradient, weights)
+    if not periodic:
+        result[0] = 0.
+    return result / dx

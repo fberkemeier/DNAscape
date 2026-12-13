@@ -40,8 +40,7 @@ class BrowserPreferences:
         ui.add_body_html("<script>" + Path(__file__).with_name("static").joinpath(
             "preferences.js").read_text(encoding="utf-8") + "</script>")
         with ui.element("div").classes("dn-preferences-loading").mark("preferences-loading") as self.loading:
-            ui.spinner(size="sm")
-            ui.label("Loading your preferences…")
+            ui.label("Launching DNAscape")
         ui.on("dnascapePreferences", self.receive)
         ui.on("dnascapePreferenceStorageError", self.storage_error)
         self.client.on_connect(lambda: ui.run_javascript("window.dnascapePreferences.load()"))

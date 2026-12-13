@@ -7,7 +7,6 @@ with NaN by default; ``return_info=True`` in rmap exposes the validity mask.
 from collections.abc import Mapping
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 from .mapping import map_coalescence_events_xt
 
@@ -85,6 +84,8 @@ def map_fraction_to_mean_fraction(
 
 
 def _monotone_fraction(field, monotonic_policy="raise", temporal_smoothw=1):
+    from scipy.ndimage import uniform_filter1d
+
     window = int(temporal_smoothw)
     if window != temporal_smoothw or window < 1:
         raise ValueError("temporal_smoothw must be a positive integer number of time samples.")

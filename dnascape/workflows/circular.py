@@ -108,7 +108,6 @@ def circular_preview_options(options, *, layout="Rings", outer_radius=None, inne
     options["dnascapeAspectRatio"] = 1.
     options["dataZoom"] = []
     tooltip = options.get("tooltip", {})
-    hover = bool(tooltip.get("show"))
     pointer = {**tooltip.get("axisPointer", {}), "show": False, "type": "none", "snap": True}
     options["tooltip"] = {**tooltip, "trigger": "item", "triggerOn": "none", "axisPointer": pointer}
     options["axisPointer"] = {"show": False, "triggerOn": "none"}

@@ -305,10 +305,10 @@ class ConeHazard:
         from scipy.sparse import coo_matrix
 
         data_blocks, row_blocks, column_blocks = [], [], []
+        data, rows, columns = [], [], []
         entries = 0
         for index in range(1, self.t.size):
             check_cancelled()
-            data, rows, columns = [], [], []
             geometry, full_tail = self._geometry(index)
 
             def add_column(interval, receivers, column, coefficient):
@@ -362,12 +362,16 @@ class ConeHazard:
                 data_blocks.append(np.concatenate(data))
                 row_blocks.append(np.concatenate(rows))
                 column_blocks.append(np.concatenate(columns))
+                # Drop each set of partial arrays before the final COO buffers.
+                data.clear()
+                rows.clear()
+                columns.clear()
         if not entries:
             return
         values = np.concatenate(data_blocks)
         row = np.concatenate(row_blocks)
         column = np.concatenate(column_blocks)
-        del data_blocks, row_blocks, column_blocks, data, rows, columns
+        del data_blocks, row_blocks, column_blocks
         check_cancelled()
         operator = coo_matrix((values, (row, column)), shape=(self.t.size * self.n, (self.t.size - 1) * (self.n + 1))).tocsr()
         operator.eliminate_zeros()

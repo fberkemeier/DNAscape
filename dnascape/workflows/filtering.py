@@ -8,14 +8,17 @@ import re
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
-import pandas as pd
 
 from dnascape.workflows.uploads import UploadInspection, materialize_upload
 from dnascape.workflows.modulation import (
     ProfileModulationSettings, aligned_modulation, modulate_region, modulation_metadata, resolve_modulation,
 )
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 FILTER_SELECTIONS = {
@@ -307,6 +310,8 @@ def read_filter_profile(
 
 def _upload_table(inspection: UploadInspection, columns=None) -> pd.DataFrame:
     # Inspection already checks compressed/expanded sizes and the table shape.
+    import pandas as pd
+
     payload = inspection._normalized_payload or inspection.content
     if inspection.compressed and inspection._normalized_payload is None:
         payload = gzip.decompress(payload)

@@ -1,6 +1,17 @@
 Release Notes
 =============
 
+0.1.6
+-----
+
+* Reduced app startup time and memory use, and made revisiting pages faster.
+  The app now displays “Launching DNAscape” while it applies saved settings.
+* Sped up Mapping calculations for replication timing, replicated fraction,
+  fork directionality and fork densities. Reduced memory use when fitting
+  and resampling large profiles.
+* Accelerated Simulation, especially for periodic regions, stalled forks
+  and simulations that track replication over time.
+
 0.1.5
 -----
 

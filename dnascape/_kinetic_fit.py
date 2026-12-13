@@ -21,7 +21,7 @@ from scipy.special import gamma
 from ._fit_bounds import fit_bounds
 from ._fit_constraints import current_fit_constraint, fit_free_mask, has_fit_constraint, project_fit
 from ._kinetic_tail import eventual_sources
-from .inverse import _compact_space_time_field
+from .mapping import _compact_space_time_field, _sample_time_grid
 from .utils import (
     _fit_progress_enabled,
     check_cancelled,
@@ -94,11 +94,7 @@ def _supplied_on_clock(field, clock, native_clock, n, resolution_time, name, pos
     )
     if np.array_equal(clock, source_time):
         return np.broadcast_to(rows, (len(clock), n))
-    lower = np.clip(np.searchsorted(source_time, clock, side="right") - 1, 0, len(rows) - 1)
-    upper = np.minimum(lower + 1, len(rows) - 1)
-    denominator = np.maximum(source_time[upper] - source_time[lower], 1e-300)
-    weight = np.clip((clock - source_time[lower]) / denominator, 0.0, 1.0)
-    interpolated = (1.0 - weight[:, None]) * rows[lower] + weight[:, None] * rows[upper]
+    interpolated = _sample_time_grid(rows, source_time, clock, 1e-300)
     return np.broadcast_to(interpolated, (len(clock), n))
 
 
@@ -117,9 +113,11 @@ def _transport_type(variable_speed, temporal_speed):
 class _StaticHazardAdapter:
     """Expose the stationary-cell primitive through the full-field interface."""
 
-    def __init__(self, speed, clock, resolution, periodic, radius, *, fixed_speed=False):
+    def __init__(self, speed, clock, resolution, periodic, radius, *, fixed_speed=False, fit_speed=False):
         if fixed_speed:
             from ._kinetic_static_fit import FixedSpatialHazard as primitive
+        elif fit_speed:
+            from ._kinetic_static_fit import FixedRateSpatialHazard as primitive
         else:
             from ._hazard_static import StationaryHazard as primitive
 
@@ -976,6 +974,8 @@ def fit_kinetic(
 
     def field_derivative(operator, d_hazard):
         options = {"with_speed": target == "fork_speed"}
+        if target == "fork_speed" and isinstance(operator, UniformKineticsHazard):
+            options["with_rate"] = False
         if isinstance(operator, (FastTransportHazard, StationarySourceHazard)):
             options["with_rate"] = target == "initiation_rate"
         if (isinstance(operator, StationarySourceHazard) and target == "fork_speed" and form == "t"
@@ -990,7 +990,11 @@ def fit_kinetic(
         record_gradient = need_gradient or (retain_gradient and budget > 0)
         fitted, model_state = model.evaluate(p, need_state=record_gradient)
         rate, speed = (fitted, fixed) if target == "initiation_rate" else (fixed, fitted)
-        continuing = variable_speed and np.all(rate[-1] > 0.) and np.isfinite(rate[-1]).all()
+        continuing = (
+            (variable_speed or target == "fork_speed")
+            and np.all(rate[-1] > 0.)
+            and np.isfinite(rate[-1]).all()
+        )
         if observation == "timing" and not continuing and not np.all(eventual_sources(rate[-1], dx, radius, perQ)):
             if enforce_completion:
                 calls += 1
@@ -1010,7 +1014,8 @@ def fit_kinetic(
                 operator = stationary(speed, clock, dx, perQ, radius,
                                       differentiate_speed=target == "fork_speed" and record_gradient)
             elif static_primitive:
-                operator = _StaticHazardAdapter(speed, clock, dx, perQ, radius, fixed_speed=variable_speed)
+                operator = _StaticHazardAdapter(speed, clock, dx, perQ, radius, fixed_speed=variable_speed,
+                                                fit_speed=target == "fork_speed")
             elif (
                 backend == "auto"
                 and target == "initiation_rate"
@@ -1081,7 +1086,7 @@ def fit_kinetic(
                 q = np.bincount(groups, q, minlength=survival_field.shape[1])
             # Keep only one residual per receiver until a proposal is
             # accepted. Rejected steps never need a full time-space adjoint.
-            d_hazard = (q if variable_speed and not need_gradient else
+            d_hazard = (q if not need_gradient else
                         -weights[:, None] * survival_field * q[None, :] * (2.0 / observation_count))
         else:
             fraction = -np.expm1(-np.maximum(hazard, 0.0))
@@ -1271,7 +1276,7 @@ def fit_kinetic(
             derivative = np.asarray([[slope * (2.0 / observation_count) / scale_loss]])
             result["gradient"] += model.gradient(derivative, p, model_state)
             return
-        if variable_speed and observation == "timing":
+        if observation == "timing":
             q = d_hazard
             d_hazard = -weights[:, None] * result["survival"]
             d_hazard *= q[None, :]

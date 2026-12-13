@@ -22,8 +22,8 @@ _DENSE_OUTPUT_VALUES = 2_000_000
 class _Output:
     """Append temporal slices with bounded RAM and no final dense duplicate."""
 
-    def __init__(self, n):
-        self.n, self.count, self.capacity = n, 0, 16
+    def __init__(self, n, capacity=16):
+        self.n, self.count, self.capacity = n, 0, capacity
         self.values = self.allocate(self.capacity)
 
     def allocate(self, capacity):
@@ -77,43 +77,47 @@ class _Input:
     def at(self, time):
         if self.static:
             return self.values[:, 0]
-        k = int(
-            np.clip(np.searchsorted(self.clock, time, side="right") - 1, 0, len(self.clock) - 2)
-        )
-        w = np.clip((time - self.clock[k]) / (self.clock[k + 1] - self.clock[k]), 0.0, 1.0)
+        k = int(np.searchsorted(self.clock, time, side="right")) - 1
+        if k < 0:
+            return self.values[:, 0]
+        if k == len(self.clock) - 1 or time == self.clock[k]:
+            return self.values[:, k]
+        w = (time - self.clock[k]) / (self.clock[k + 1] - self.clock[k])
         return (1.0 - w) * self.values[:, k] + w * self.values[:, k + 1]
 
 
 def _conditional_transport(density, velocity, dx, periodic, direction):
-    previous, following = np.roll(density, 1), np.roll(density, -1)
-    if not periodic:
-        previous[0] = (
-            -density[0] if direction == 1 else 2 * density[0] - density[min(1, len(density) - 1)]
-        )
-        following[-1] = (
-            -density[-1] if direction == -1 else 2 * density[-1] - density[max(0, len(density) - 2)]
-        )
-    backward, forward = density - previous, following - density
+    # Neighbouring cells share a difference. Only boundary slopes need
+    # ghost values, and inflow is zero at the open ends.
+    delta = np.diff(density)
+    backward, forward = np.empty_like(density), np.empty_like(density)
+    backward[1:] = forward[:-1] = delta
+    if periodic:
+        backward[0] = forward[-1] = density[0] - density[-1]
+    else:
+        first, last = density[0], density[-1]
+        previous = -first if direction == 1 else 2 * first - density[min(1, len(density) - 1)]
+        following = -last if direction == -1 else 2 * last - density[max(0, len(density) - 2)]
+        backward[0], forward[-1] = first - previous, following - last
     slope = np.where(
         backward * forward > 0.0, np.sign(backward) * np.minimum(abs(backward), abs(forward)), 0.0
     )
+    flux = np.maximum(density + (0.5 * direction) * slope, 0.0)
+    wrap = 0.5 * (velocity[0] + velocity[-1]) if periodic else None
+    face = 0.5 * (velocity[1:] + velocity[:-1])
+    change = np.empty_like(density)
     if direction == 1:
-        face = 0.5 * (velocity + np.roll(velocity, -1))
-        flux = face * np.maximum(density + 0.5 * slope, 0.0)
-        if not periodic:
-            flux[-1] = velocity[-1] * max(density[-1] + 0.5 * slope[-1], 0.0)
-        incoming = np.roll(flux, 1)
-        if not periodic:
-            incoming[0] = 0.0
+        flux[:-1] *= face
+        flux[-1] *= wrap if periodic else velocity[-1]
+        change[0] = (flux[-1] if periodic else 0.0) - flux[0]
+        np.subtract(flux[:-1], flux[1:], out=change[1:])
     else:
-        face = 0.5 * (velocity + np.roll(velocity, 1))
-        flux = face * np.maximum(density - 0.5 * slope, 0.0)
-        if not periodic:
-            flux[0] = velocity[0] * max(density[0] - 0.5 * slope[0], 0.0)
-        incoming = np.roll(flux, -1)
-        if not periodic:
-            incoming[-1] = 0.0
-    return (incoming - flux) / dx
+        flux[1:] *= face
+        flux[0] *= wrap if periodic else velocity[0]
+        change[-1] = (flux[0] if periodic else 0.0) - flux[-1]
+        np.subtract(flux[1:], flux[:-1], out=change[:-1])
+    change /= dx
+    return change
 
 
 class _Transport:
@@ -128,11 +132,12 @@ class _Transport:
 
     def advance(self, start, end, rate, speed):
         i0, i1, v0, v1 = rate.at(start), rate.at(end), speed.at(start), speed.at(end)
-        vmax, imax = max(np.max(v0), np.max(v1)), max(np.max(i0), np.max(i1))
+        vmax = max(np.max(v0), np.max(v1))
         # Transport stability and reaction accuracy are independent of the
         # display clock. No adaptive ODE controller revisits a step.
         step = (self.cfl if self.counts else min(self.cfl, 0.65)) * self.dx / vmax
         if self.counts:
+            imax = max(np.max(i0), np.max(i1))
             step = min(step, 0.02 / np.sqrt(max(imax * vmax, 1e-300)))
         steps = max(1, int(np.ceil((end - start) / step)))
         if self.native is not None:
@@ -154,45 +159,45 @@ class _Transport:
 
         def rhs(y, w):
             r, v = (1.0 - w) * i0 + w * i1, (1.0 - w) * v0 + w * v1
-            s = np.exp(-np.maximum(y[:n], 0.0)) if self.counts else np.zeros(n)
             plus, minus = np.maximum(y[n : 2 * n], 0.0), np.maximum(y[2 * n : 3 * n], 0.0)
             velocity = np.broadcast_to(v, (n,))
-            return np.concatenate(
-                (
-                    v * (plus + minus),
-                    r + _conditional_transport(plus, velocity, self.dx, self.periodic, 1),
-                    r + _conditional_transport(minus, velocity, self.dx, self.periodic, -1),
-                    np.broadcast_to(r * s, (n,)),
-                    np.where(s > self.floor, 2 * v * plus * minus * s, 0.0),
-                )
-            )
+            out = np.empty_like(y)
+            out[:n] = v * (plus + minus)
+            out[n : 2 * n] = r + _conditional_transport(plus, velocity, self.dx, self.periodic, 1)
+            out[2 * n : 3 * n] = r + _conditional_transport(minus, velocity, self.dx, self.periodic, -1)
+            if self.counts:
+                s = np.exp(-np.maximum(y[:n], 0.0))
+                out[3 * n : 4 * n] = r * s
+                out[4 * n :] = np.where(s > self.floor, 2 * v * plus * minus * s, 0.0)
+            return out
 
+        active = self.state if self.counts else self.state[: 3 * n]
         for j in range(steps):
             if j % 32 == 0:
                 check_cancelled()
             w = j / steps
-            k1 = rhs(self.state, w)
+            k1 = rhs(active, w)
             if not self.counts:
-                k2 = rhs(self.state + h * k1, w + 1.0 / steps)
-                self.state = np.maximum(self.state + 0.5 * h * (k1 + k2), 0.0)
+                k2 = rhs(active + h * k1, w + 1.0 / steps)
+                np.maximum(active + 0.5 * h * (k1 + k2), 0.0, out=active)
                 continue
             k2 = rhs(self.state + 0.5 * h * k1, w + 0.5 / steps)
             k3 = rhs(self.state + 0.5 * h * k2, w + 0.5 / steps)
             k4 = rhs(self.state + h * k3, w + 1.0 / steps)
-            self.state = np.maximum(self.state + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4), 0.0)
+            np.maximum(active + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4), 0.0, out=active)
 
 
 class _Stationary:
     def __init__(self, n, dx, periodic, rate, speed, floor):
-        from ._hazard_static import StationaryHazard
+        from ._kinetic_static_fit import FixedSpatialHazard
 
         self.rate = np.broadcast_to(rate.at(0.0), (n,))
         self.speed = np.broadcast_to(speed.at(0.0), (n,))
-        self.operator = StationaryHazard(self.speed, [0.0], dx, periodic, np.inf, cache_bytes=0)
+        self.operator = FixedSpatialHazard(self.speed, [0.0], dx, periodic, np.inf, cache_bytes=0)
         # Periodic mean-field transport wraps conditional fork populations,
         # rather than discarding incoming forks at an influence-radius cap.
         self.operator.cap = np.inf
-        self.operator.forward(self.rate)
+        self.center = self.operator._prepare_source(self.rate)
         self.n, self.floor = n, floor
         self.state = np.zeros(5 * n)
         self.method = "stationary_cone_primitives"
@@ -201,10 +206,9 @@ class _Stationary:
         )
 
     def values(self, time):
-        op = self.operator
-        hazard, left, right = op._slice(time)
-        plus = (op.center_prefix[0] - left[0]) / self.speed
-        minus = (right[0] - op.center_prefix[0]) / self.speed
+        hazard, ml, mr = self.operator.cone_integrals(time, self.center)
+        plus = (self.center[0] - ml) / self.speed
+        minus = (mr - self.center[0]) / self.speed
         s = np.exp(-np.maximum(hazard, 0.0))
         birth = self.rate * s
         death = np.where(s > self.floor, 2 * self.speed * plus * minus * s, 0.0)
@@ -297,19 +301,28 @@ class _Uniform(_Stationary):
         return hazard, plus, minus, birth, death
 
 
-def _fields(state, n, rate, velocity, floor):
-    s = np.exp(-np.maximum(state[:n], 0.0))
-    right, left = s * state[n : 2 * n], s * state[2 * n : 3 * n]
-    return {
-        "replicated_fraction_xt": -np.expm1(-np.maximum(state[:n], 0.0)),
-        "right_fork_density_xt": right,
-        "left_fork_density_xt": left,
-        "fork_density_xt": right + left,
-        "initiation_events_xt": rate * s,
-        "coalescence_events_xt": np.where(
-            s > floor, 2 * velocity * s * state[n : 2 * n] * state[2 * n : 3 * n], 0.0
-        ),
-    }
+def _fields(state, n, rate, velocity, time, floor, keys):
+    # The median and completion tests always need fraction, including on
+    # count-only routes. Other fields only need to exist when exported.
+    hazard = np.maximum(state[:n], 0.0)
+    fields = {"replicated_fraction_xt": -np.expm1(-hazard)}
+    if not keys or keys == {"replicated_fraction_xt"}:
+        return fields
+    s = np.exp(-hazard)
+    plus, minus = state[n : 2 * n], state[2 * n : 3 * n]
+    if "right_fork_density_xt" in keys:
+        fields["right_fork_density_xt"] = s * plus
+    if "left_fork_density_xt" in keys:
+        fields["left_fork_density_xt"] = s * minus
+    if "fork_density_xt" in keys:
+        fields["fork_density_xt"] = s * plus + s * minus
+    if "initiation_events_xt" in keys:
+        fields["initiation_events_xt"] = rate.at(time) * s
+    if "coalescence_events_xt" in keys:
+        fields["coalescence_events_xt"] = np.where(
+            s > floor, 2 * velocity.at(time) * s * plus * minus, 0.0
+        )
+    return fields
 
 
 def _median_crossing(solver, before, start, end, speed, n):
@@ -436,7 +449,16 @@ def kinetic_event_densities(
         "initiation_events_xt",
         "coalescence_events_xt",
     }
-    stored = {key: _Output(n) for key in keys}
+    from ._resources import hosted
+
+    limited = hosted()
+    capacity = 16
+    if explicit_clock is not None and len(explicit_clock) <= 100_000:
+        if n * len(explicit_clock) * len(keys) <= 64_000_000:
+            capacity = len(explicit_clock)
+    stored = {key: _Output(n, capacity) for key in keys}
+    has_rate = explicit_clock is not None or np.any(rate.values)
+    has_tail = explicit_clock is not None or np.any(rate.values[:, -1])
     times, previous, median = [], 0.0, None
     baseline = np.zeros(2 * n)
     support_end = max(float(rate.clock[-1]), float(velocity.clock[-1]))
@@ -453,14 +475,16 @@ def kinetic_event_densities(
             end = index * dt
             if maximum is not None:
                 end = min(end, float(maximum))
-        stops = np.r_[knots[(knots > previous) & (knots < end)], end]
+        first, last = knots.searchsorted(previous, "right"), knots.searchsorted(end)
         before = solver.state.copy() if median is None else None
         start = previous
-        for stop in stops:
+        for stop in knots[first:last]:
             if stop > start:
                 solver.advance(start, float(stop), rate, velocity)
             start = float(stop)
-        fields = _fields(solver.state, n, rate.at(end), velocity.at(end), floor)
+        if end > start:
+            solver.advance(start, end, rate, velocity)
+        fields = _fields(solver.state, n, rate, velocity, end, floor, keys)
         fraction = float(np.mean(fields["replicated_fraction_xt"]))
         if median is None and fraction >= 0.5:
             median = _median_crossing(solver, before, previous, end, velocity, n)
@@ -470,7 +494,7 @@ def kinetic_event_densities(
                     solver.state = before
                     solver.advance(previous, maximum, rate, velocity)
                     end = maximum
-                    fields = _fields(solver.state, n, rate.at(end), velocity.at(end), floor)
+                    fields = _fields(solver.state, n, rate, velocity, end, floor, keys)
         times.append(end)
         for key in keys:
             stored[key].append(fields[key])
@@ -489,17 +513,15 @@ def kinetic_event_densities(
                 break
             if complete and index and np.max(1.0 - fields["replicated_fraction_xt"]) < 1e-9:
                 break
-            if index and not np.any(rate.values):
+            if index and not has_rate:
                 break
-            if end >= pulse_end and not np.any(rate.values[:, -1]):
+            if end >= pulse_end and not has_tail:
                 if time_multiplier is not None and median is None:
                     raise ValueError(
                         "The replicated fraction never reaches 50%; specify an explicit maximum time."
                     )
                 break
-        from ._resources import hosted
-
-        if len(times) >= 100_000 or (hosted() and n * (len(times) + 1) * len(keys) > 64_000_000):
+        if len(times) >= 100_000 or (limited and n * (len(times) + 1) * len(keys) > 64_000_000):
             raise ValueError(
                 "The requested event output is too large; use a coarser output resolution."
             )

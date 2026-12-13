@@ -297,7 +297,7 @@ def index() -> None:
             page_activity.acknowledge(slug)
             discard_page(slug)
         page_state["active"] = slug
-        render_navigation.refresh()
+        sync_navigation()
         show_page(slug)
         page_activity.acknowledge(slug)
 
@@ -356,13 +356,45 @@ def index() -> None:
                     "dnascape_logo_small.svg", alt="DNAscape — return to Overview",
                 ).classes("dn-sidebar-logo")
 
-            @ui.refreshable
-            def render_navigation() -> None:
-                def render_activity(slug: str, label: str) -> None:
+            nav_buttons: dict[str, Button] = {}
+            nav_indicators: dict[str, tuple[str, ui.element]] = {}
+
+            with ui.column().classes("dn-nav-list"):
+                for slug, label, icon in NAV_ITEMS:
+                    with (
+                        ui.button(on_click=_handler(navigate, slug))
+                        .props("flat no-caps align=left")
+                        .classes("dn-nav-button")
+                        .mark(f"nav-{slug}")
+                    ) as button:
+                        if slug == "plotting":
+                            ui.html(PLOT_ICON_SVG).classes("dn-nav-plot-icon dn-plot-icon-wrap")
+                        else:
+                            assert icon is not None
+                            ui.html(icon).classes("dn-nav-symbol dn-nav-outline-icon")
+                        ui.label(label).classes("dn-nav-label")
+                    nav_buttons[slug] = button
+
+            def sync_navigation() -> None:
+                # Keep the controls and their handlers alive across page switches.
+                for slug, label, _ in NAV_ITEMS:
+                    button = nav_buttons[slug]
+                    active = page_state["active"] == slug
+                    if ("dn-nav-active" in button.classes) != active:
+                        if active:
+                            button.classes(add="dn-nav-active")
+                        else:
+                            button.classes(remove="dn-nav-active")
                     indicator = page_activity.indicator(slug)
+                    previous = nav_indicators.get(slug)
+                    if previous:
+                        if previous[0] == indicator:
+                            continue
+                        previous[1].delete()
+                        del nav_indicators[slug]
                     if indicator is None:
-                        return
-                    with ui.element("span").classes("dn-nav-status").props("role=status"):
+                        continue
+                    with button, ui.element("span").classes("dn-nav-status").props("role=status") as badge:
                         if indicator == "running":
                             ui.spinner(size="14px", color="primary").props(
                                 f'aria-label="{label} running"'
@@ -371,36 +403,10 @@ def index() -> None:
                             ui.icon("check", size="1em", color="primary").props(
                                 f'aria-label="{label} complete"'
                             ).mark(f"nav-{slug}-complete")
+                    nav_indicators[slug] = indicator, badge
 
-                with ui.column().classes("dn-nav-list"):
-                    for slug, label, icon in NAV_ITEMS:
-                        if slug == "plotting":
-                            with (
-                                ui.button(on_click=_handler(navigate, slug))
-                                .props("flat no-caps align=left")
-                                .mark(f"nav-{slug}")
-                            ) as button:
-                                ui.html(PLOT_ICON_SVG).classes("dn-nav-plot-icon dn-plot-icon-wrap")
-                                ui.label(label).classes("dn-nav-label")
-                                render_activity(slug, label)
-                        else:
-                            assert icon is not None
-                            with (
-                                ui.button(on_click=_handler(navigate, slug))
-                                .props("flat no-caps align=left")
-                                .mark(f"nav-{slug}")
-                            ) as button:
-                                ui.html(icon).classes("dn-nav-symbol dn-nav-outline-icon")
-                                ui.label(label).classes("dn-nav-label")
-                                render_activity(slug, label)
-                        button.classes(
-                            "dn-nav-button dn-nav-active"
-                            if page_state["active"] == slug
-                            else "dn-nav-button"
-                        )
-
-            page_activity.on_change = render_navigation.refresh
-            render_navigation()
+            page_activity.on_change = sync_navigation
+            sync_navigation()
             ui.space()
             with ui.row().classes("dn-sidebar-links"):
                 with (
@@ -502,11 +508,22 @@ def index() -> None:
         if persist:
             preferences.save()
 
-    settings_dialog = create_settings_dialog(on_apply=apply_application_settings)
+    # Build Settings on first use in this client's persistent shell.
+    # The menu item that triggered it can be recreated when the theme changes.
+    shell_slot = ui.context.slot
+    settings_dialog = None
+
+    def open_settings() -> None:
+        nonlocal settings_dialog
+        if settings_dialog is None:
+            with shell_slot:
+                settings_dialog = create_settings_dialog(on_apply=apply_application_settings)
+        settings_dialog.open()
 
     def load_preferences() -> None:
         dark_mode.set_value({"system": None, "light": False, "dark": True}[export_settings.theme_mode])
-        settings_dialog.load(export_settings)
+        if settings_dialog is not None:
+            settings_dialog.load(export_settings)
         apply_application_settings(persist=False)
 
     preferences = BrowserPreferences(on_load=load_preferences)
@@ -578,7 +595,8 @@ def index() -> None:
         preferences.save(reset=True)
         sync_control_font_size()
         sync_theme()
-        settings_dialog.load(defaults)
+        if settings_dialog is not None:
+            settings_dialog.load(defaults)
         body.classes(
             add="dn-field-help-enabled" if defaults.show_help else None,
             remove=None if defaults.show_help else "dn-field-help-enabled",
@@ -592,7 +610,7 @@ def index() -> None:
         drawer.show()
         sync_drawer_controls()
         page_state["active"] = "overview"
-        render_navigation.refresh()
+        sync_navigation()
         show_page("overview")
         reset_dialog.close()
         notify(
@@ -678,7 +696,7 @@ def index() -> None:
             True: ("Dark theme", "dark_mode", "system"),
         }[dark_mode.value]
         with (
-            ui.menu_item(on_click=settings_dialog.open)
+            ui.menu_item(on_click=open_settings)
             .props('aria-label="Open settings"')
             .classes("dn-app-menu-item")
             .mark("menu-settings")

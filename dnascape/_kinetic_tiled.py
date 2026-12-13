@@ -196,7 +196,9 @@ class TiledKineticFit:
             if len(self.model.clock) * candidate.length <= 24_000_000:
                 return remember(candidate)
         if self.static:
-            return _StaticHazardAdapter(*args, fixed_speed=self.variable_speed)
+            return _StaticHazardAdapter(
+                *args, fixed_speed=self.variable_speed, fit_speed=self.model.target == "fork_speed"
+            )
         if self.backend == "auto" and self.model.target == "initiation_rate":
             if self.constant_convolution_fits(speed.shape[1], periodic):
                 return remember(ConstantSpeedConvolution(*args))

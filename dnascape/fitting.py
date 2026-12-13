@@ -5,17 +5,12 @@ import os
 import time
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
-from scipy.optimize import least_squares, minimize
-from scipy.signal import fftconvolve
-from scipy.special import gamma
 
 from ._spatial_firing import timing_mse_gradient
 from ._fit_bounds import fit_bounds, initial_rate
 from ._fit_constraints import fit_free_mask, has_fit_constraint, project_fit
 from ._periodic_firing import PeriodicFiringSmoother
 from .constants import mapt
-from .io import _resolve_data_path, savecsv
 from .mapping import (
     _map_firing_timing_legacy_linear,
     _normalise_resolution_x,
@@ -41,6 +36,13 @@ from .utils import (
 # the already subsampled fitting grid.
 _FULL_TIMING_DIAGNOSTIC_CELL_CAP = 1_000_000
 _FULL_TIMING_DIAGNOSTIC_WORK_CAP = 10_000_000
+
+
+def minimize(*args, **kwargs):
+    """Load the optimiser only for fits that actually use it."""
+    from scipy.optimize import minimize as scipy_minimize
+
+    return scipy_minimize(*args, **kwargs)
 
 
 def _stochastic_mapping_model(options, resolution):
@@ -656,6 +658,8 @@ def map_timing_firing(
     #np.savetxt(f"data/fit_error/mse_chr{chr_number}.txt", mse_list, fmt="%.6f")
 
     if save_errQ:
+        from .io import savecsv
+
         savecsv(arr=mse_list, chr_number=chr_number, stitle="fit_error", outpath="fit_error")
         
     return _RmapInfoArray(
@@ -1266,6 +1270,8 @@ def _trapz_weights(time_axis):
 
 
 def _symmetric_convolution(values, kernel):
+    from scipy.signal import fftconvolve
+
     kernel = np.asarray(kernel, dtype=float)
     full_kernel = np.concatenate((kernel[:0:-1], kernel))
     out = fftconvolve(np.asarray(values, dtype=float), full_kernel, mode="same")
@@ -1313,6 +1319,8 @@ def _weibull_delay_profile(delay, n):
 
 
 def _weibull_alpha_initial(target_timing, fork_speed, shape=2.0, floor=1e-12):
+    from scipy.special import gamma
+
     T = np.asarray(target_timing, dtype=float)
     speed_values = np.asarray(fork_speed, dtype=float).reshape(-1)
     speed = float(np.nanmedian(speed_values[np.isfinite(speed_values) & (speed_values > 0)]))
@@ -2891,6 +2899,8 @@ def map_timing_firing_spatial_speed(
     Every supplied position remains refinable. Pass zero for true chromosome
     ends; periodic fits already have flanking context and are unaffected.
     """
+    from scipy.ndimage import uniform_filter1d
+
     del resolution_time, time_grid
     resolution = _normalise_resolution_x(resolution, resolution_x=resolution_x)
     target_shape = _canonical_speed_target_shape(target_shape)
@@ -5202,6 +5212,8 @@ def _fit_crossed_spacetime_speed(
     print_every=1,
     start_phase="space",
 ):
+    from scipy.optimize import least_squares
+
     if perQ:
         raise NotImplementedError("crossed fork-speed fitting currently supports linear geometry only.")
     T = np.asarray(observed_timing, dtype=float)
@@ -7404,6 +7416,8 @@ def rfit(
     mapping, it is treated as the older data-array argument. The older
     ``source_feature``, ``d1``, and ``d2`` names are still accepted as aliases.
     """
+    from .io import _resolve_data_path
+
     from .routing import _canonical_assumption, rmap
 
     if source_feature is not None:

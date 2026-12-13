@@ -1,4 +1,4 @@
-"""Exact receiver-only updates for spatial initiation with fixed spatial speed."""
+"""Stationary cell integrals for spatial initiation and fork-speed fitting."""
 
 from collections import OrderedDict
 
@@ -64,7 +64,7 @@ class FixedSpatialHazard(StationaryHazard):
             mass += turns * self.mass[-1]
         return mass, moment
 
-    def forward(self, rate, record=False):
+    def _prepare_source(self, rate, record=False):
         ensure_capacity(len(self.t) * self.receiver_count * 64 + self.n * 128,
                         "Evaluating replication timing")
         self.recorded = record
@@ -75,12 +75,27 @@ class FixedSpatialHazard(StationaryHazard):
         self.moment = np.r_[0., np.cumsum(self.rate * (
             self.y[:-1] * self.dx + .5 * self.slow * self.dx ** 2))]
         mass, moment, self.center = self._prefix(self.centers)
+        return mass, moment
+
+    def cone_integrals(self, times, center, selected=None):
+        """Return hazard and endpoint masses for a block or a quadrature node."""
+        mass, moment = center
+        first = selected.start if selected is not None else None
+        ml, ql = self._integrals(self._endpoint(times, -1, first))
+        if first == 1 and selected.stop >= len(self.t):
+            # A short clock can fit in one block. The first endpoint still
+            # completes half of its travel-coordinate searches.
+            report_measured_work(.5)
+        mr, qr = self._integrals(self._endpoint(times, 1, first))
+        distance = self.yc * (2 * mass - ml - mr) + ql + qr - 2 * moment
+        return times * (mr - ml) - distance, ml, mr
+
+    def forward(self, rate, record=False):
+        center = self._prepare_source(rate, record)
         out = np.zeros((len(self.t), self.receiver_count))
         for selected, times in self._blocks():
-            ml, ql = self._integrals(self._endpoint(times, -1, selected.start))
-            mr, qr = self._integrals(self._endpoint(times, 1, selected.start))
-            distance = self.yc * (2 * mass - ml - mr) + ql + qr - 2 * moment
-            np.maximum(times * (mr - ml) - distance, 0., out=out[selected])
+            hazard, _, _ = self.cone_integrals(times, center, selected)
+            np.maximum(hazard, 0., out=out[selected])
             report_measured_work(min(selected.stop - 1, len(self.t) - 1) / (len(self.t) - 1))
         self.active = out > 0 if record else None
         return out
@@ -120,6 +135,51 @@ class FixedSpatialHazard(StationaryHazard):
     def release_working(self):
         self.active = self.center = None
         super().release_working()
+
+
+class FixedRateSpatialHazard(FixedSpatialHazard):
+    """Same exact cell integrals, but differentiate only the travel clock."""
+
+    def backward(self, gradient, with_speed=True):
+        if not with_speed:
+            return super().backward(gradient, with_speed=False)
+        if not self.recorded:
+            raise RuntimeError("Record a prediction before differentiating it.")
+        gradient = np.asarray(gradient)
+        if gradient.shape != self.active.shape:
+            raise ValueError("Hazard gradient must match (time, position).")
+        gq, gy, gw = np.zeros(self.n + 1), np.zeros(self.n + 1), np.zeros(self.n)
+        receiver, center = np.zeros(self.receiver_count), np.zeros(self.receiver_count)
+
+        def scatter(geometry, b):
+            cell, h, _, turns = geometry
+            j = cell.ravel()
+            density = self.rate[cell]
+            mass = self.mass[cell] + h * density
+            if turns is not None:
+                gq[-1] += np.sum(turns * b)
+                gy[-1] += np.sum((.5 * turns * (turns - 1.) * self.mass[-1] + turns * mass) * b)
+                mass += turns * self.mass[-1]
+            gq[:-1] += np.bincount(j, b.ravel(), minlength=self.n)
+            gy[:-1] += np.bincount(j, (density * h * b).ravel(), minlength=self.n)
+            gw[:] += np.bincount(j, (.5 * density * h * h * b).ravel(), minlength=self.n)
+            return mass
+
+        cell, h, _, mass, q = self.center
+        for selected, times in self._blocks():
+            g = gradient[selected] * self.active[selected]
+            ml = scatter(self._endpoint(times, -1, selected.start), -g)
+            mr = scatter(self._endpoint(times, 1, selected.start), -g)
+            receiver += np.sum(g * (ml + mr - 2 * mass), axis=0)
+            center += g.sum(axis=0)
+        scatter((cell, h, q, None), 2 * center)
+        qm = np.cumsum(gq[:0:-1])[::-1]
+        gy[:-1] += qm * self.rate * self.dx
+        gy[self.receivers] += receiver
+        gw += .5 * qm * self.rate * self.dx**2
+        gw[self.receivers] += .5 * self.dx * receiver
+        gw += self.dx * np.cumsum(gy[:0:-1])[::-1]
+        return np.broadcast_to(0., gw.shape), -gw / self.speed**2
 
 
 class StaticInitiationTiming(TiledKineticFit):

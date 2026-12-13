@@ -25,6 +25,39 @@ def spatial_bin_count(start: float, end: float, resolution: float) -> int:
     return max(1, int(math.ceil(ratio)))
 
 
+def _interpolate_profiles(output, positions, native_positions, matrix):
+    """Reuse interpolation locations across time columns of a spatial profile."""
+    if matrix.shape[1] < 48 or len(matrix) < 2 or matrix.dtype != np.float64:
+        for column in range(matrix.shape[1]):
+            output[:, column] = np.interp(positions, native_positions, matrix[:, column])
+        return
+    from dnascape.utils import check_cancelled
+
+    # Keep two row blocks in cache. Compute the same piecewise slopes as
+    # np.interp, holding the first and last samples outside their support.
+    block = max(1, 65536 // matrix.shape[1])
+    for start in range(0, len(positions), block):
+        check_cancelled()
+        current = slice(start, start + block)
+        x = np.clip(positions[current], native_positions[0], native_positions[-1])
+        left = np.searchsorted(native_positions, x, side="right") - 1
+        right = np.minimum(left + 1, len(matrix) - 1)
+        offsets = x - native_positions[left]
+        widths = native_positions[right] - native_positions[left]
+        widths[right == left] = 1.
+        lo = matrix[left]
+        out = output[current]
+        with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+            np.subtract(matrix[right], lo, out=out)
+            out /= widths[:, None]
+            out *= offsets[:, None]
+            out += lo
+        if not np.isfinite(out).all():
+            # Delegate missing data and overflow at exact grid points to NumPy.
+            for column in range(matrix.shape[1]):
+                out[:, column] = np.interp(x, native_positions, matrix[:, column])
+
+
 def resample_spatial(
     values: np.ndarray,
     *,
@@ -99,8 +132,7 @@ def resample_spatial(
         # slope. Inside the last source bin, extend its final sample unchanged.
         stop = min(array.shape[0], last + 1)
         native_positions = source_start + np.arange(first, stop) * source_resolution
-        for column in range(columns):
-            output[:, column] = np.interp(positions, native_positions, matrix[first:stop, column])
+        _interpolate_profiles(output, positions, native_positions, matrix[first:stop])
     else:
         edges = np.minimum(start + np.arange(count + 1) * resolution, end)
         coordinates = np.clip(

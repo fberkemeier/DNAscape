@@ -3236,7 +3236,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 else "pairwise"
                             ),
                         )
-                        resolution_x_value = _number(resolution_x, "Spatial resolution")
+                        _number(resolution_x, "Spatial resolution")
                         region_start_value = _number(region_start, "Region start")
                         configured_region_end = _number(region_end, "Region end")
                         use_selected_end = (

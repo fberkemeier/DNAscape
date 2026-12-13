@@ -721,7 +721,6 @@ body.body--dark .dn-app-menu {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 0.75rem;
   background: var(--dn-panel, white);
   color: var(--dn-muted, #403932);
 }

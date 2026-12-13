@@ -21,9 +21,39 @@ def disk_backed(values):
     return False
 
 
+def _fraction_inplace(hazard):
+    """Convert a private hazard buffer without another space-time allocation."""
+    np.maximum(hazard, 0., out=hazard)
+    np.negative(hazard, out=hazard)
+    np.expm1(hazard, out=hazard)
+    np.negative(hazard, out=hazard)
+    return hazard
+
+
+def _forward_transport(args, steps=None):
+    """One prediction has no adjoint. Reuse geometry only across repeated steps."""
+    velocity = args[0]
+    if velocity.strides[1] == 0:
+        from ._kinetic_ir_t import TemporalTransport as transport
+    elif velocity.strides[0] == 0:
+        from ._kinetic_ir_xt import FixedSpeedTransport as transport
+    else:
+        from ._hazard_transport import FastTransportHazard as transport
+    # The general transport uses direct source interpolation on its
+    # speed-only path. With record=False no gradient is actually computed.
+    varying = velocity.strides[0] != 0 and velocity.strides[1] != 0
+    op = transport(*args, uniform_speed=True, differentiate_speed=varying)
+    op._steps_override = steps
+    if velocity.strides[0] != 0:
+        # A single forward pass never revisits the geometry of a changing
+        # velocity. Keep only the travel coordinates for the current step.
+        op._CACHE_BYTES = 0
+    return op
+
+
 def mapped_fraction(firing, speed, n, clock, dx, dt, periodic, radius, backend):
     from ._kinetic_tiled import disk_array
-    from .mapping import _expand_space_time_field, _field_time_length, _spatial_length
+    from .mapping import _compact_space_time_field, _field_time_length, _spatial_length
 
     required = n * len(clock) * np.dtype(float).itemsize
     free = shutil.disk_usage(tempfile.gettempdir()).free
@@ -36,7 +66,7 @@ def mapped_fraction(firing, speed, n, clock, dx, dt, periodic, radius, backend):
     static = (backend == "auto" and _field_time_length(firing, n) is None
               and _field_time_length(speed, n) is None)
     if static:
-        from ._hazard_static import StationaryHazard
+        from ._kinetic_static_fit import FixedSpatialHazard
 
         rate = np.broadcast_to(np.asarray(firing, dtype=float).reshape(-1), (n,))
         velocity = np.broadcast_to(np.asarray(speed, dtype=float).reshape(-1), (n,))
@@ -64,11 +94,12 @@ def mapped_fraction(firing, speed, n, clock, dx, dt, periodic, radius, backend):
                 low = (first + (stop - first) * start / len(clock)) / n
                 high = (first + (stop - first) * min(1., (start + block) / len(clock))) / n
                 with measured_work_phase(low, high):
-                    op = StationaryHazard(velocity[indices], times, dx, local_periodic, cap, cache_bytes=0)
-                    hazard = op.forward(rate[indices])[int(leading):, first - left:stop - left].copy()
-                np.negative(hazard, out=hazard)
-                np.expm1(hazard, out=hazard)
-                np.negative(hazard, out=hazard)
+                    op = FixedSpatialHazard(
+                        velocity[indices], times, dx, local_periodic, cap, cache_bytes=0,
+                        receivers=slice(first - left, stop - left),
+                    )
+                    hazard = op.forward(rate[indices])[int(leading):]
+                _fraction_inplace(hazard)
                 result[first:stop, start:start + block] = hazard.T
                 del hazard, op
                 report_measured_work(high)
@@ -83,7 +114,7 @@ def mapped_fraction(firing, speed, n, clock, dx, dt, periodic, radius, backend):
         raw = np.asarray(values)
         if _spatial_length(raw) is not None:
             raw = raw[indices]
-        expanded = _expand_space_time_field(raw, len(clock), len(indices), clock, dt, name, positive)
+        expanded = _compact_space_time_field(raw, len(clock), len(indices), clock, dt, name, positive)
         return np.vstack((expanded[:1], expanded)) if leading else expanded
 
     uniform_speed = uniform_rate = True
@@ -142,21 +173,17 @@ def mapped_fraction(firing, speed, n, clock, dx, dt, periodic, radius, backend):
             from ._hazard_fft import ConstantSpeedConvolution
             op = ConstantSpeedConvolution(*args)
         elif stationary_source:
-            from ._hazard_stationary_source import StationarySourceHazard
-            op = StationarySourceHazard(*args, differentiate_speed=False)
+            from ._kinetic_ir_t import TemporalStationary
+            op = TemporalStationary(*args, differentiate_speed=False)
         elif backend == "auto":
-            from ._hazard_transport import FastTransportHazard
-            op = FastTransportHazard(*args, uniform_speed=True, differentiate_speed=False)
-            op._steps_override = steps
+            op = _forward_transport(args, steps)
         else:
             from ._hazard import HazardOperator
             op = HazardOperator(velocity, times, resolution=dx, periodic=local_periodic,
                                 radius=cap, backend=backend)
         with measured_work_phase(first / n, stop / n):
-            hazard = op.forward(rate)[int(leading):, first - left:stop - left].copy()
-        np.negative(hazard, out=hazard)
-        np.expm1(hazard, out=hazard)
-        np.negative(hazard, out=hazard)
+            hazard = op.forward(rate)[int(leading):, first - left:stop - left]
+        _fraction_inplace(hazard)
         result[first:stop] = hazard.T
         del rate, velocity, hazard, op
         report_measured_work(stop / n)

@@ -6,7 +6,6 @@ use O(positions) memory, without a dense Jacobian or a time-position array.
 """
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 from .utils import check_cancelled, fast_shift_add
 
@@ -23,6 +22,8 @@ def timing_mse_gradient(
     that recurrence includes all neighboring origins. Reflection is pulled
     back through the same index map used by the forward prediction.
     """
+    from scipy.ndimage import uniform_filter1d
+
     rates = np.asarray(rates, dtype=float)
     indexes = np.arange(rates.size)
     edge_bins = int(edge_bins)
