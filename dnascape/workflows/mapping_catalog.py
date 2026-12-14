@@ -882,9 +882,9 @@ _SETTING_DESCRIPTIONS = {
     "rate_bounds": "Lower and upper bounds for initiation-rate fitting.",
     "speed_bounds": "Lower and upper bounds for fork-speed fitting.",
     "speed_regularization": (
-        "Noise-adaptive smoothness penalty on spatial fork speeds in the integrated "
-        "timing fit using supplied directionality; zero disables the penalty."
+        "Positive multiplier for automatic smoothing and the pull towards the reference speed."
     ),
+    "reference_speed": "Preferred fork speed where timing and directionality provide little information. Leave blank to estimate it.",
     "firing_bounds": "Lower and upper bounds for fitted initiation rates.",
     "initial_fork_speed": "Starting fork-speed value for fitting, in kb/min.",
     "initial_initiation_rate": "Starting initiation-rate value; automatic uses the route's native estimate.",
@@ -908,6 +908,15 @@ _SETTING_DESCRIPTIONS = {
     "alpha_smooth": "Penalty on differences between neighbouring log-amplitudes and Weibull shapes.",
     "alpha_prior": "Penalty on moving log-amplitudes away from their initial guess.",
     "adaptive_fitting": "Start large fits on a coarser grid, then refine and verify at the selected resolution.",
+    "paired_fit": "Fit timing and directionality together while limiting abrupt speed changes.",
+    "paired_iterations": "Maximum number of joint timing and speed updates.",
+    "paired_gap_timing": "Skip bins with this timing and zero directionality. Leave blank to use all bins.",
+    "bidirectional_fit": "Fit speed to both reverse mappings, keeping measured timing and RFD fixed.",
+    "bidirectional_iterations": "Maximum number of fork speed updates.",
+    "bidirectional_gap_timing": "Skip bins with this timing and zero RFD. Clear to use all bins.",
+    "bidirectional_weight": "Higher values favour agreement with measured fork directionality.",
+    "bidirectional_prior": "Higher values keep fitted speeds closer to the mean.",
+    "bidirectional_length": "Larger values discourage abrupt speed changes between neighbouring bins.",
     "relative_tolerance": "Skip converged neighbourhoods; 0.001 allows 0.1% prediction error. Zero disables this.",
     "floor": "Lower numerical floor for fitted initiation-rate fields.",
     "unreplicated_floor": "Numerical floor when conditioning on unreplicated DNA.",
@@ -940,6 +949,15 @@ _SETTING_LABELS = {
     "alpha_smooth": "Spatial smoothness",
     "alpha_prior": "Initial-guess penalty",
     "adaptive_fitting": "Adaptive fitting",
+    "paired_fit": "Paired fit",
+    "paired_iterations": "Refinement iterations",
+    "paired_gap_timing": "Gap timing",
+    "bidirectional_fit": "Bidirectional fit",
+    "bidirectional_iterations": "Fit iterations",
+    "bidirectional_gap_timing": "Gap timing",
+    "bidirectional_weight": "RFD weight",
+    "bidirectional_prior": "Speed penalty",
+    "bidirectional_length": "Speed smoothing length",
     "relative_tolerance": "Fit tolerance",
     "spacetime_order": "Fitting order",
     "fit_weibull_shape": "Fit Weibull shape",
@@ -967,6 +985,7 @@ _SETTING_LABELS = {
     "stall_rate_per_kb": "Stall rate",
     "refine_edge_kb": "Maximum edge context",
     "speed_regularization": "Speed regularization",
+    "reference_speed": "Reference speed",
 }
 
 _SETTING_DESCRIPTIONS.update({
@@ -1049,6 +1068,8 @@ _SETTING_CHOICES: dict[str, tuple[Any, ...]] = {
 }
 
 _BOOLEAN_SETTINGS = {
+    "bidirectional_fit",
+    "paired_fit",
     "adaptive_fitting",
     "perQ",
     "fit_weibull_shape",
@@ -1056,6 +1077,8 @@ _BOOLEAN_SETTINGS = {
     "ffiring_forkQ",
 }
 _INTEGER_SETTINGS = {
+    "bidirectional_iterations",
+    "paired_iterations",
     "tail_fit_points",
     "temporal_smoothw",
     "spatial_knots",
@@ -1082,6 +1105,9 @@ _PAIR_SETTINGS = {
 _LIST_SETTINGS = {"time_grid", "x_array"}
 _TEXT_SETTINGS = {"region_names"}
 _POSITIVE_SETTINGS = {
+    "bidirectional_prior",
+    "speed_regularization",
+    "reference_speed",
     "tolerance",
     "resolution",
     "resolution_time",
@@ -1099,8 +1125,9 @@ _POSITIVE_SETTINGS = {
     "tau",
 }
 _NONNEGATIVE_SETTINGS = {
+    "bidirectional_weight",
+    "bidirectional_length",
     "relative_tolerance",
-    "speed_regularization",
     "tail_tolerance",
     "density_floor",
     "regularization",
@@ -1134,6 +1161,11 @@ _SETTING_UNITS = {
     "interval_kb": "kb",
     "neighbourhood_range": "kb",
     "initial_fork_speed": "kb/min",
+    "reference_speed": "kb/min",
+    "paired_gap_timing": "min",
+    "bidirectional_gap_timing": "min",
+    "bidirectional_weight": "min",
+    "bidirectional_length": "kb",
     "refine_edge_kb": "kb",
     "weibull_delay": "min",
     "weibull_onset": "min",
@@ -1721,7 +1753,19 @@ def _route_settings(spec: Any, inputs: tuple[MappingInput, ...]) -> tuple[Mappin
             default = "periodic" if defaults.get("perQ") else "linear"
             has_default = True
         location = _SETTING_LOCATIONS.get(name, "settings")
-        efficiency_resolution = spec.target == "origin_efficiency" and name == "resolution"
+        label, unit = _setting_label(name), _SETTING_UNITS.get(name)
+        description = _SETTING_DESCRIPTIONS.get(
+            name, "Optional setting accepted by this exact DNAscape mapping route."
+        )
+        if spec.target == "origin_efficiency" and name == "resolution":
+            label, unit = "Data resolution", "kb"
+            description = "Width of each data bin; uploads default to 1 kb."
+        elif spec.method == "timing_and_directionality_to_spatial_fork_speed" and name == "smoothw":
+            label, unit, step = "Directionality smoothing", "bins", 1
+            kind = "integer"
+            description = "Average fork directionality across this many bins before fitting."
+        elif spec.method == "timing_and_directionality_to_spatial_fork_speed" and name == "adaptive_fitting":
+            description = "Start large fits on a coarser grid. Masked fits use the selected resolution throughout."
         # Mapping uses one Periodic switch for deterministic and stochastic
         # routes. Retain the string alias only for saved/programmatic requests.
         if name == "geometry" and has_geometry:
@@ -1729,7 +1773,7 @@ def _route_settings(spec: Any, inputs: tuple[MappingInput, ...]) -> tuple[Mappin
         settings.append(
             MappingSetting(
                 key=name,
-                label="Data resolution" if efficiency_resolution else _setting_label(name),
+                label=label,
                 category=_SETTING_CATEGORIES.get(name, "fitting"),
                 location=location,
                 kind=kind,
@@ -1737,11 +1781,8 @@ def _route_settings(spec: Any, inputs: tuple[MappingInput, ...]) -> tuple[Mappin
                 has_default=has_default,
                 default=default,
                 allowed_values=allowed_values,
-                description="Width of each data bin; uploads default to 1 kb." if efficiency_resolution else _SETTING_DESCRIPTIONS.get(
-                    name,
-                    "Optional setting accepted by this exact DNAscape mapping route.",
-                ),
-                unit="kb" if efficiency_resolution else _SETTING_UNITS.get(name),
+                description=description,
+                unit=unit,
                 min_value=minimum,
                 max_value=maximum,
                 step=step,

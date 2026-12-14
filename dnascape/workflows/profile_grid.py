@@ -2,50 +2,110 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from dnascape.workflows.filtering import _upload_table, profile_coordinates
 
 
-def spatial_profile_rows(inspection, chromosome=None):
-    """Select a chromosome from row-based tables without flattening separate regions."""
+def _chromosome_labels(inspection):
     column = next((name for name in inspection.columns if str(name).lower() in {"chr", "chrom", "chromosome"}), None)
     if column is None or inspection.source_format not in {"tsv", "csv", "txt"}:
+        return None
+    return _upload_table(inspection, [column])[column].astype(str)
+
+
+def spatial_profile_rows(inspection, chromosome=None):
+    """Select a chromosome from row-based tables without flattening separate regions."""
+    labels = _chromosome_labels(inspection)
+    if labels is None:
         return None, ()
-    labels = _upload_table(inspection, [column])[column].astype(str).to_numpy()
-    names = tuple(dict.fromkeys(labels.tolist()))
+    names = tuple(labels.unique())
+    if not names:
+        raise ValueError("The profile has no chromosome rows.")
     if chromosome is None and len(names) > 1:
         return None, names
     selected = chromosome or names[0]
     if selected not in names:
         raise ValueError("Choose a chromosome present in the source data.")
-    return labels == selected, names
+    return labels.to_numpy() == selected, names
 
 
 def spatial_profile_grid(inspection, length, *, source_bin_size=1000, source_start=0, chromosome=None):
     """Return positions and half-open intervals in kb, retaining supplied coordinates."""
-    positions, intervals = profile_coordinates(inspection, length)
+    positions, intervals, supplied, _rows = spatial_profile_grid_with_rows(
+        inspection, length, source_bin_size=source_bin_size, source_start=source_start, chromosome=chromosome,
+    )
+    return positions, intervals, supplied
+
+
+def spatial_profile_grid_with_rows(inspection, length, *, source_bin_size=1000, source_start=0, chromosome=None):
+    """Read each coordinate and chromosome column once for a conversion."""
     rows, chromosomes = spatial_profile_rows(inspection, chromosome)
     if rows is None and len(chromosomes) > 1:
         raise ValueError("Choose one chromosome before configuring its region and binning.")
+    positions, intervals = profile_coordinates(inspection, length)
     supplied = positions is not None
     if positions is None:
-        positions = (source_start + np.arange(length, dtype=float) * source_bin_size) / 1000
-    positions = np.asarray(positions, dtype=float)
-    if rows is not None:
-        positions = positions[rows] if supplied else (source_start + np.arange(np.count_nonzero(rows), dtype=float) * source_bin_size) / 1000
+        count = length if rows is None else np.count_nonzero(rows)
+        positions = (source_start + np.arange(count, dtype=float) * source_bin_size) / 1000
+    elif rows is not None:
+        positions = positions[rows]
         if intervals is not None:
             intervals = np.asarray(intervals)[rows]
-        length = positions.size
+    return positions, _profile_intervals(positions, intervals, source_bin_size), supplied, rows
+
+
+def _profile_intervals(positions, intervals, source_bin_size):
     if not positions.size or not np.isfinite(positions).all() or np.any(np.diff(positions) <= 0):
         raise ValueError("Spatial coordinates must be finite and increasing.")
     if intervals is None:
-        step = float(np.median(np.diff(positions))) if length > 1 else source_bin_size / 1000
+        step = float(np.median(np.diff(positions))) if positions.size > 1 else source_bin_size / 1000
         intervals = np.column_stack((positions, np.r_[positions[1:], positions[-1] + step]))
     intervals = np.asarray(intervals, dtype=float)
     if not np.isfinite(intervals).all() or np.any(intervals[:, 1] <= intervals[:, 0]) or np.any(intervals[1:, 0] < intervals[:-1, 1] - 1e-10):
         raise ValueError("Spatial intervals must be ordered and non-overlapping.")
-    return positions, intervals, supplied
+    return intervals
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileExtent:
+    """Only scalar grid metadata is retained between edits, in bp."""
+
+    count: int
+    start: int = 0
+    end: int | None = None
+    resolution: int | None = None
+
+    def bounds(self, source_bin_size):
+        step = self.resolution or source_bin_size
+        return self.start, self.end if self.end is not None else self.start + self.count * step, step
+
+
+def profile_extents(inspection, length) -> dict[str | None, ProfileExtent]:
+    """Summarise all chromosomes once, without building grids for unlabelled arrays."""
+    labels = _chromosome_labels(inspection)
+    groups = {None: None} if labels is None else labels.groupby(labels, sort=False).indices
+    if not groups or length < 1:
+        raise ValueError("The spatial profile is empty.")
+    positions, intervals = profile_coordinates(inspection, length)
+    extents = {}
+    for name, rows in groups.items():
+        count = length if rows is None else len(rows)
+        if positions is None:
+            extents[name] = ProfileExtent(count)
+            continue
+        x = positions if rows is None else positions[rows]
+        spans = intervals if rows is None or intervals is None else intervals[rows]
+        bins = _profile_intervals(x, spans, 1000)
+        start = int(round(bins[0, 0] * 1000))
+        if spans is None and count == 1:
+            extents[name] = ProfileExtent(count, start)
+        else:
+            step = max(1, int(round(np.median(bins[:, 1] - bins[:, 0]) * 1000)))
+            extents[name] = ProfileExtent(count, start, int(round(bins[-1, 1] * 1000)), step)
+    return extents
 
 
 def _aggregate_profile_bins(matrix, intervals, starts, ends, aggregation, cancel):

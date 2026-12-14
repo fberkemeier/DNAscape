@@ -142,7 +142,7 @@ def _entry_row(
     entry: CacheEntry,
     *,
     download: Callable[[str], Any],
-    open_entry: Callable[[str], None],
+    open_entry: Callable[[str], Any],
     remove: Callable[[str], None],
     set_keep: Callable[[str, bool], None],
     open_raw: Callable[[str, str], Any] | None = None,
@@ -190,7 +190,10 @@ def _entry_row(
                     lambda destination, entry_id=entry.id: open_raw(entry_id, destination),
                     marker=f"cache-open-{entry.id}",
                 ).classes("dn-cache-icon-action")
-            elif entry.navigate_to is not None and entry.payload is not None:
+            elif entry.navigate_to is not None and (
+                entry.payload is not None
+                or (entry.navigate_to == "data-management" and entry.artifact is not None)
+            ):
                 with (
                     ui.button(
                         icon="open_in_new",
@@ -350,7 +353,13 @@ def render(navigate: Callable[[str], None]) -> None:
                 return
             await open_raw_artifact(entry.artifact, destination, navigate)
 
-        def open_entry(entry_id: str) -> None:
+        async def open_entry(entry_id: str) -> None:
+            entry = cache.get(entry_id)
+            if entry is not None and entry.navigate_to == "data-management" and entry.artifact is not None:
+                # Data Manager accepts files, not workflow restores. An unconsumed
+                # restore request would discard its workspace on every visit.
+                await open_raw_artifact(entry.artifact, entry.navigate_to, navigate, preferred_input="data")
+                return
             try:
                 entry = cache.activate(entry_id)
             except ValueError as exc:
@@ -358,7 +367,8 @@ def render(navigate: Callable[[str], None]) -> None:
                 refresh_all()
                 return
             assert entry.navigate_to is not None
-            navigate(entry.navigate_to)
+            with ui.context.client:
+                navigate(entry.navigate_to)
 
         def remove_entry(entry_id: str) -> None:
             entry = cache.get(entry_id)

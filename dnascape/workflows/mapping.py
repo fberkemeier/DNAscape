@@ -94,7 +94,9 @@ _DIAGNOSTIC_KEYS = {
     "valid_mask", "unidentifiable_count", "invalid_policy", "converged",
     "convergence_message", "optimizer_evaluations", "unreplicated_at_end",
     "identifiability", "forward_model", "firing_form", "speed_form",
-    "regularization", "speed_anchor", "fit_objective", "fit_mse", "fit_used_descent",
+    "regularization", "speed_anchor", "speed_bound_fraction", "fit_objective", "fit_mse", "fit_used_descent",
+    "fit_mse_description", "fork_speed_shape",
+    "timing_offset", "timing_offsets", "directionality_mse", "speed_prior_scale", "timing_huber_threshold",
     "fit_edge_bins", "fit_taper_bins", "fit_periodic_smoothing_kb",
     "fork_speed_time_origin", "fork_speed_time_scale",
     "terminal_survival", "extrapolated_tail", "tail_policy", "initial_policy",
@@ -1572,9 +1574,9 @@ def _collect_result_outputs(
             raise RuntimeError(f"DNAscape returned no numeric {route.target!r} values.")
         outputs[route.target] = array
 
-    supplemental_keys = {
+    supplemental_keys = (
         str(key) for key in info if str(key) in _FIT_OUTPUT_KEYS or str(key).endswith("_fit")
-    }
+    )
     for key in supplemental_keys:
         if key in outputs:
             continue
@@ -2093,6 +2095,7 @@ def run_mapping(
             from dnascape._fit_constraints import fit_constraint_context
             with fit_constraint_context(constraint):
                 if (constraint is not None and not prepared.route.unified_kinetics
+                        and prepared.route.method != 'timing_and_directionality_to_spatial_fork_speed'
                         and prepared.route.target == 'fork_speed' and 'replication_timing' in execution_source):
                     from dnascape.inverse import fit_timing_fork_speed
                     accepted = {'initial_fork_speed', 'resolution_time', 'time_grid', 'T0', 'perQ',

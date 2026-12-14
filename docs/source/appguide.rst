@@ -319,8 +319,9 @@ Combined sources must have matching shapes and supplied coordinates. The
 result is one profile and one generated file. **Smoothing**, **Value scaling**
 and **Invert** prepare each source before the individual or combined formula.
 Invert remains available independently of the selected scaling mode.
-Smoothing, scaling and inversion also remain active with Apply configuration off.
-Inactive smoothing-window, scaling and custom-fill fields do not affect conversion.
+**Apply transform** controls smoothing, scaling, inversion, formulas and combining.
+Turn it off to keep these settings for later and skip them during conversion.
+**Apply configuration** and **Region transforms** each work independently.
 
 .. _data-region-transforms:
 
@@ -491,13 +492,104 @@ resulting prediction, not just the fitted curve.
    predicted data. It differs from a numerical floor on the target values.
 
 **Fit iterations and Fit step**
-   Spatial and temporal phases each default to **10 iterations**. Space-time
+   Kinetic fits default to **10 iterations** per spatial or temporal phase. Space-time
    fits expose **Space fit iterations** and **Time fit iterations**, each with
    its own step. **Fitting order** alternates the two phases, or completes space
    then time or time then space. One iteration is one proposed block update;
    line-search evaluations do not inflate the displayed counter. Fit steps
    limit changes in positive log-parameters, and rejected proposals retain the
    best prediction.
+
+**Spatial fork speed from timing and directionality**
+   Use timing in minutes and directionality between −1 and 1 on the same
+   genomic grid. DNAscape integrates directionality divided by speed to
+   reconstruct timing. Leave **Timing anchor T0** off to estimate the
+   timing offset. If you know the time at the boundary just before the
+   first bin, set it in minutes. **Periodic** fits always estimate the
+   offset and are intended for circular regions.
+
+   For a linear chromosome, turn **Periodic** off and choose a **Fit method**
+   under **Mapping settings → Fitting**. Select **Whole region** to use
+   the entire chromosome. Cropping before fitting changes the mean constraint
+   and the timing offsets.
+
+   **Bidirectional fit** keeps the two measurements fixed. It fits speed
+   so that measured fork directionality (RFD) predicts timing and measured
+   timing predicts RFD. **Paired fit** estimates a consistent pair of
+   timing and directionality profiles together with the speed.
+   Choose **All plots** in Preview to compare both profiles with the data.
+   The primary download is fork speed. The two fitted profiles can also
+   be selected separately in **Raw data**.
+
+   Both methods estimate T0 automatically for each continuous stretch of
+   data. **Mean speed** fixes the average over covered bins that are free
+   to vary. The default is 1.49 kb/min with bounds of 0.55 to 2.35 kb/min.
+   This mean is an assumption. Agreement with both inputs alone cannot
+   independently validate the speed.
+
+   In advanced settings, **Gap timing** excludes only bins that have
+   exactly that timing and zero RFD. Clear it to include every bin.
+   Keep the original resolution to preserve the padding. The observed
+   and fitted profiles show the same padding as the downloads. These
+   values and the speeds in gaps are placeholders.
+
+   For the K562 ENCODE Repli-seq and OK-seq example, use **Bidirectional
+   fit** with 1 kb bins, **Gap timing** of 550 min and up to 28 **Fit
+   iterations**. The defaults are **RFD weight** 280 min, **Speed
+   penalty** 62 and **Speed smoothing length** 70 kb. The last two
+   settings regularise the speed alone. Prepared tracks use a common
+   30–550 min timing scale and Gaussian smoothing within covered stretches
+   (σ of 85 kb for timing and 45 kb for RFD). Upload prepared tracks
+   directly. Both the speed preview and the download use the mean speed
+   in gaps. These bins do not contribute to the fit or its errors.
+
+   For the separately calibrated **K562 chr1** tracks, choose **Fork
+   speed** with **Space** dependence and **Replication timing + Fork
+   directionality**. Use **Whole region**, 1 kb resolution and **Periodic**
+   off. Under **Fitting**, choose **Bidirectional fit** and click
+   **K562 chr1 preset**. This sets 36 iterations, mean 1.49 kb/min,
+   bounds 0.55–2.35 kb/min, gap timing 550 min, RFD weight 390 min,
+   speed penalty 50 and speed smoothing length 20 kb.
+   The preset sets fit parameters only. It assumes the prepared
+   chromosome 1 tracks (Gaussian σ of 100 kb for timing and 45 kb for
+   RFD, nonlinear timing calibration and RFD scaled to about ±0.8).
+   The same settings work for the more heavily smoothed 60 kb RFD track.
+   Upload these tracks without further scaling or smoothing.
+
+   In Python, pass ``bidirectional_fit=True`` and
+   ``bidirectional_gap_timing=550.`` to ``rmap`` for this example.
+   Python keeps every bin when the gap value is omitted.
+
+   **Paired fit** allows up to 150 **Refinement iterations** by default.
+   For the K562 Pongor example
+   at 1 kb resolution, the best tested inputs used the original RT and
+   RFD smoothed with a Gaussian of width 17 kb within covered stretches.
+   Set **Gap timing** to 30 min for these files. Apply smoothing only once.
+
+   Select **Standard** for the controls below.
+
+   Leave **Reference speed** blank to estimate it from the two tracks,
+   or enter an independent estimate in kb/min. The fit favours speeds
+   near this reference where the data provide little information. It
+   can still infer slower and faster regions within the selected bounds.
+
+   **Fit iterations** defaults to 30. **Adaptive fitting** shares this
+   budget between a coarse start and refinement at the selected resolution.
+   Short profiles, small budgets and fits with frozen regions use the
+   selected resolution throughout. **Directionality smoothing** averages
+   the input over a window in bins.
+
+   **Speed regularization** controls both spatial smoothing and the
+   preference for the reference speed. Start at 4. DNAscape adjusts the
+   strength using timing noise and local disagreement between the tracks.
+   Increase it for smoother profiles or decrease it to allow more local
+   variation. Large timing discrepancies have less influence on the fit.
+   The reported MSE still includes every bin.
+
+   Check the reconstructed timing and residuals. In regions with flat
+   timing or near-zero directionality, a smooth profile may mostly reflect
+   the reference speed. Check the input coordinates, units and missing
+   regions before interpreting large residuals or speeds near the bounds.
 
 **Adaptive fitting and Fit tolerance**
    Large fits start on coarser grids and refine at the selected resolution.

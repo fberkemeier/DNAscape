@@ -1397,14 +1397,47 @@ def map_timing_directionality_fork_speed(
     target_form="space",
     speed_bounds=None,
     speed_regularization=4.0,
+    maxiter=30,
+    adaptive_fitting=True,
+    reference_speed=None,
+    paired_fit=False,
+    paired_iterations=150,
+    paired_gap_timing=None,
+    bidirectional_fit=False,
+    bidirectional_iterations=28,
+    bidirectional_gap_timing=None,
+    bidirectional_weight=280.,
+    bidirectional_prior=62.,
+    bidirectional_length=70.,
 ):
     """Infer positive constant or spatial speed by fitting integrated timing.
 
     The forward identity is ``RFD = edge_speed * dT / resolution``. Fitting
     its integral avoids amplifying timing noise through finite differences.
     An omitted ``T0`` fits a shared timing offset; periodic timing always has
-    a free offset. Spatial speeds use a first-difference penalty controlled
-    by ``speed_regularization`` and strengthened by the estimated timing noise.
+    a free offset. Spatial fits use a robust timing loss and regularize both
+    neighbouring speeds and log speed relative to ``reference_speed`` (kb/min,
+    inferred from the tracks if omitted). ``speed_regularization`` scales both
+    penalties. The reported MSE still includes all supplied timing values.
+    For spatial fits, ``maxiter`` limits the total number of solver steps.
+    Adaptive fitting spends part of that budget on a coarse initial estimate
+    for long profiles. The final objective always uses the original grid.
+
+    With ``paired_fit=True``, jointly fit spatial speed and timing on an
+    open chromosome, with automatic T0 per covered stretch. The mean of
+    unfrozen, covered speeds is fixed at ``reference_speed`` (default 1.49
+    kb/min). The default bounds are 0.55 and 2.35 kb/min. To exclude padding
+    where RFD is zero, specify its exact timing value as ``paired_gap_timing``.
+    Any Gaussian smoothing of the inputs must be done before fitting.
+    Obtain both fitted profiles with ``rmap(..., return_info=True)``.
+
+    With ``bidirectional_fit=True``, fit only speed. Reconstruct timing
+    from the supplied RFD and independently predict RFD from the supplied
+    timing. The mean and bounds default to the same values as the paired
+    fit. Set ``bidirectional_gap_timing`` to the exact padding time of
+    bins with zero RFD to fit a separate intercept per covered stretch.
+    The RFD weight is in minutes, the prior sets the speed penalty, and
+    the length in kb controls the penalty on neighbouring speeds.
     """
 
     resolution = _normalise_resolution_x(resolution, resolution_x=resolution_x)
@@ -1429,11 +1462,45 @@ def map_timing_directionality_fork_speed(
     form = {"scalar": "constant", "x": "space", "spatial": "space"}.get(form, form)
     if form not in {"constant", "space"}:
         raise ValueError("target_form must be 'constant' or 'space'.")
+    if not isinstance(paired_fit, (bool, np.bool_)):
+        raise ValueError("Paired fit must be a boolean.")
+    if not isinstance(bidirectional_fit, (bool, np.bool_)):
+        raise ValueError("Bidirectional fit must be a boolean.")
+    if paired_fit and bidirectional_fit:
+        raise ValueError("Choose either Paired fit or Bidirectional fit.")
+    if paired_gap_timing is not None and not paired_fit:
+        raise ValueError("Gap timing requires Paired fit.")
+    if bidirectional_gap_timing is not None and not bidirectional_fit:
+        raise ValueError("Bidirectional gap timing requires Bidirectional fit.")
+    if paired_fit or bidirectional_fit:
+        method = "Paired fit" if paired_fit else "Bidirectional fit"
+        if form != "space" or perQ or T0 is not None or smoothw is not None:
+            raise ValueError(
+                f"{method} requires spatial fork speed, Periodic off, automatic T0 "
+                "and no directionality smoothing."
+            )
+        if reference_speed is None:
+            reference_speed = 1.49
     speed_regularization = float(speed_regularization)
     if not np.isfinite(speed_regularization) or speed_regularization <= 0:
         raise ValueError("speed_regularization must be finite and > 0.")
 
     observed_directionality = np.clip(directionality_values, -1.0, 1.0)
+    from ._fit_bounds import fit_bounds
+
+    if paired_fit or bidirectional_fit:
+        from .directionality_inverse import fit_paired_directionality_speed
+
+        return fit_paired_directionality_speed(
+            timing_values, observed_directionality, resolution=resolution,
+            bounds=fit_bounds(speed_bounds, (.55, 2.35), label="speed_bounds"),
+            reference_speed=reference_speed,
+            iterations=paired_iterations if paired_fit else bidirectional_iterations,
+            gap_timing=paired_gap_timing if paired_fit else bidirectional_gap_timing,
+            reverse_weights=None if paired_fit else (
+                bidirectional_weight, bidirectional_prior, bidirectional_length,
+            ),
+        )
     fitted_directionality = (
         observed_directionality
         if smoothw is None
@@ -1442,6 +1509,7 @@ def map_timing_directionality_fork_speed(
     from .directionality_inverse import (
         fit_spatial_directionality_speed,
         integrated_directionality,
+        spatial_reference_speed,
     )
 
     reference_time = None if T0 is None else float(T0)
@@ -1459,24 +1527,32 @@ def map_timing_directionality_fork_speed(
             "fork directionality."
         )
     denominator = float(np.dot(integral, observed))
-    reference_speed = (float(np.dot(integral, integral) / denominator)
-                       if denominator > 0 else np.nan)
+    if reference_speed is not None:
+        if form != "space":
+            raise ValueError("reference_speed applies only to spatial fork speed.")
+        if (isinstance(reference_speed, (bool, np.bool_)) or np.ndim(reference_speed)
+                or not np.isfinite(float(reference_speed)) or float(reference_speed) <= 0):
+            raise ValueError("reference_speed must be finite and > 0.")
+        reference_speed = float(reference_speed)
+        if not np.any(integral):
+            raise ValueError("Directionality is too flat to identify a positive fork speed.")
+    else:
+        reference_speed = (float(np.dot(integral, integral) / denominator)
+                           if denominator > 0 else np.nan)
+        if form == "space":
+            reference_speed = spatial_reference_speed(
+                integral, observed, reference_speed, centered=centered,
+            )
     if not np.isfinite(reference_speed) or reference_speed <= 0:
         raise ValueError(
             "Timing gradients and fork directionality do not identify a positive "
             "fork speed."
         )
-    if speed_bounds is None:
-        low = max(reference_speed * 0.05, 0.01)
-        high = min(max(reference_speed * 5.0, low * 10.0), 10.0)
-        if high <= low:
-            high = low * 10.0
-    else:
-        if len(speed_bounds) != 2:
-            raise ValueError("speed_bounds must be a (min_speed, max_speed) pair.")
-        low, high = map(float, speed_bounds)
-        if not (np.isfinite(low) and np.isfinite(high)) or low <= 0 or high <= low:
-            raise ValueError("speed_bounds must satisfy 0 < min_speed < max_speed.")
+    low = max(reference_speed * 0.05, 0.01)
+    high = min(max(reference_speed * 5.0, low * 10.0), 10.0)
+    if high <= low:
+        high = low * 10.0
+    low, high = fit_bounds(speed_bounds, (low, high), label="speed_bounds")
 
     if form == "constant":
         return float(np.clip(reference_speed, low, high))
@@ -1486,6 +1562,7 @@ def map_timing_directionality_fork_speed(
         periodic=bool(perQ), reference_time=reference_time,
         reference_speed=reference_speed, bounds=(low, high),
         regularization=speed_regularization,
+        maxiter=maxiter, adaptive_fitting=adaptive_fitting,
     )
 
 

@@ -1953,22 +1953,19 @@ def prepare_data(request: DataConversionRequest, cancel: _CancelChecker | None =
         cancel=cancel,
     )
     length = values.shape[0] if request.input_form == "xt" else values.size
-    positions, intervals = profile_coordinates(request.inspection, length)
     if request.profile_binning:
         from dnascape.workflows.profile_grid import (
             rebin_spatial_profile,
-            spatial_profile_grid,
-            spatial_profile_rows,
+            spatial_profile_grid_with_rows,
         )
         if request.input_form not in {"x", "xt"}:
             raise ValueError("Region and binning require a spatial profile.")
         if request.source_bin_size <= 0 or request.source_start < 0:
             raise ValueError("Source resolution must be positive and its start non-negative.")
-        positions, intervals, _supplied = spatial_profile_grid(
+        positions, intervals, _supplied, rows = spatial_profile_grid_with_rows(
             request.inspection, length, source_bin_size=request.source_bin_size, source_start=request.source_start,
             chromosome=request.chromosome,
         )
-        rows, _chromosomes = spatial_profile_rows(request.inspection, request.chromosome)
         if rows is not None:
             values = values[rows] if request.input_form == "xt" else values.reshape(-1)[rows]
         values, positions, intervals = rebin_spatial_profile(
@@ -1976,6 +1973,8 @@ def prepare_data(request: DataConversionRequest, cancel: _CancelChecker | None =
             bin_size=request.bin_size, aggregation=request.aggregation, space_time=request.input_form == "xt",
             max_values=_track_limits(request).max_values, cancel=cancel,
         )
+    else:
+        positions, intervals = profile_coordinates(request.inspection, length)
     values = _postprocess_profile_values(values, request, cancel)
     values = _filter_plain_values(values, request, cancel, filter_preview, coordinates=(positions, intervals))
     labels = tuple(_source_labels(request, values) or ())

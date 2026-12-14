@@ -20,6 +20,7 @@ from dnascape._resources import ensure_single_source, hosted
 from app.file_downloads import download_file
 from app.notifications import notify
 from app.data_filter_controls import DataFilterControls
+from dnascape.workflows.mapping_defaults import K562_CHR1_SPEED_PRESET
 from dnascape.workflows.mapping_filter import MappingFilterSettings, compatible_filter_dependence, filtered_speed_settings
 from app.field_hints import FIELD_HINTS, MAPPING_SETTING_HINTS, field_hint
 from app.statistics_exports import HistogramStatisticsExport
@@ -190,11 +191,18 @@ _SETTING_CATEGORY_LABELS = {
     "advanced": "Advanced",
 }
 
+_SPEED_FIT_METHODS = {
+    "standard": "Standard",
+    "paired": "Paired fit",
+    "bidirectional": "Bidirectional fit",
+}
+
 _OUTPUT_LABELS = {
     "initiation_rate": "Initiation rate",
     "fork_speed": "Fork speed",
     "replication_timing": "Replication timing",
     "replication_timing_fit": "Replication timing fit",
+    "fork_directionality_fit": "Fork directionality fit",
     "fit_history": "MSE",
     "residual": "Residual",
     "replicated_fraction": "Replicated fraction",
@@ -423,6 +431,10 @@ def _slug(value: str) -> str:
 
 def _mapping_method_name(method: str, assumptions=None) -> str:
     """Keep implementation identifiers out of the preview's method summary."""
+    if assumptions and assumptions.get("bidirectional_fit"):
+        return _SPEED_FIT_METHODS["bidirectional"]
+    if assumptions and assumptions.get("paired_fit"):
+        return _SPEED_FIT_METHODS["paired"]
     if assumptions is not None and method.endswith(("to_timing_simulation", "to_fork_directionality_simulation")):
         if assumptions.get("ffiring_nr") is None and not any(float(assumptions.get(key) or 0.) > 0 for key in ("stall_rate", "stall_rate_per_kb", "fork_speed_std")):
             return "Deterministic mapping"
@@ -883,7 +895,9 @@ def _render_setting_field(setting: Any, *, automatic: bool = False, initial: Any
             .mark(marker)
         )
     if setting.kind == "choice":
-        options = {item: str(item).replace("_", " ").title() for item in setting.allowed_values}
+        options = _SPEED_FIT_METHODS if setting.key == "fit_method" else {
+            item: str(item).replace("_", " ").title() for item in setting.allowed_values
+        }
         if setting.key == "spacetime_order":
             options.update({key: label for key, label in {
                 "crossed": "Cross fitting", "space_then_time": "Space then time",
@@ -912,7 +926,8 @@ def _render_setting_field(setting: Any, *, automatic: bool = False, initial: Any
             kwargs["step"] = setting.step
         return (
             ui.number(**kwargs)
-            .props('dense placeholder="Automatic"' if automatic else "dense")
+            .props('dense placeholder="None"' if setting.key in {"paired_gap_timing", "bidirectional_gap_timing"} else
+                   'dense placeholder="Automatic"' if automatic else "dense")
             .classes("dn-field")
             .mark(marker)
         )
@@ -963,9 +978,16 @@ def _render_setting(
             control = _render_setting_field(
                 setting, automatic=automatic, initial=automatic_value,
             )
-        field_hint(control, setting.description if setting.label == "Data resolution" else MAPPING_SETTING_HINTS.get(
-            setting.key, f"Adjust {_setting_label(setting).lower()}.",
-        ))
+        if (
+            setting.label in {"Data resolution", "Directionality smoothing"}
+            or setting.key.startswith(("paired_", "bidirectional_"))
+            or setting.key == "adaptive_fitting"
+        ):
+            field_hint(control, setting.description)
+        else:
+            field_hint(control, MAPPING_SETTING_HINTS.get(
+                setting.key, f"Adjust {_setting_label(setting).lower()}.",
+            ))
         if on_change is not None:
             control.on_value_change(on_change)
             if override is not None:
@@ -985,6 +1007,10 @@ def _mapping_setting_group(setting: Any, keys: set[str]) -> str:
         return "fork_movement"
     if setting.category == "simulation":
         return "simulation"
+    if "speed_regularization" in keys and setting.key in {
+        "adaptive_fitting", "fit_method", "paired_iterations", "bidirectional_iterations",
+    }:
+        return "fitting"
     if setting.key in {"maxiter", "fit_step", "temporal_maxiter", "temporal_fit_step",
                        "weibull_shape", "weibull_delay", "fit_weibull_shape", "spacetime_order"}:
         return "fitting"
@@ -1009,6 +1035,23 @@ def _sync_contextual_mapping_settings(
         except (TypeError, ValueError):
             pass  # Allow incomplete field edits.
     active = {"refine_edge_kb": not is_periodic}
+    if route.target == "fork_speed" and "fork_directionality" in route.source_keys:
+        # Periodic integration always fits the offset. Inactive settings are
+        # also excluded from Mapping requests and Developer Mode exports.
+        active["T0"] = not is_periodic
+        method = controls.get("fit_method")
+        if method is not None:
+            # Both alternative solvers fit T0 independently on open blocks.
+            method.control.set_enabled(not is_periodic)
+            if is_periodic and method.control.value != "standard":
+                method.control.set_value("standard")
+            selected = method.control.value
+            for key in controls:
+                if key.startswith(("paired_", "bidirectional_")):
+                    active[key] = key.startswith(f"{selected}_")
+            for key in ("maxiter", "adaptive_fitting", "speed_regularization", "smoothw"):
+                active[key] = selected == "standard"
+            active["T0"] = not is_periodic and selected == "standard"
     ensemble = stalled
     for key in ("fork_speed_std", "ffiring_nr"):
         live = controls.get(key)
@@ -1031,25 +1074,77 @@ def _sync_contextual_mapping_settings(
 
 
 _MAPPING_SETTING_ORDER = (
-    "maxiter", "fit_step", "space_maxiter", "space_fit_step",
+    "fit_method", "paired_iterations", "bidirectional_iterations", "maxiter", "fit_step", "space_maxiter", "space_fit_step",
     "temporal_maxiter", "temporal_fit_step",
     "weibull_shape", "weibull_delay", "fit_weibull_shape", "spacetime_order",
 )
 
 _MAPPING_ADVANCED_ORDER = (
     "error", "neighbourhood_range", "refine_edge_kb",
+    "paired_gap_timing", "bidirectional_gap_timing", "bidirectional_weight", "bidirectional_prior", "bidirectional_length",
     "err_threshold", "deviation_threshold", "space_maxiter", "space_fit_step",
 )
 
-_FIT_PARAMETER_SETTINGS = {"rate_bounds", "speed_bounds", "firing_bounds", "err_threshold", "floor", "initial_initiation_rate", "initial_fork_speed"}
+_FIT_PARAMETER_SETTINGS = {
+    "rate_bounds", "speed_bounds", "firing_bounds", "err_threshold", "floor",
+    "initial_initiation_rate", "initial_fork_speed", "reference_speed",
+}
 
 
-def _render_fit_parameter_rows(route, settings, input_forms, input_controls, on_change):
+def _render_speed_preset(settings, lower, upper, reference):
+    """Apply only to the bidirectional method, keeping other methods' shared fields intact."""
+    method = settings["fit_method"].control
+    fields = (lower, upper, reference)
+    previous_values = None
+    was_bidirectional = method.value == "bidirectional"
+
+    def switch_method():
+        nonlocal previous_values, was_bidirectional
+        selected = method.value == "bidirectional"
+        if was_bidirectional == selected:
+            return
+        was_bidirectional = selected
+        if previous_values is None:
+            return
+        values, previous_values = previous_values, tuple(field.value for field in fields)
+        for field, value in zip(fields, values):
+            field.set_value(value)
+
+    def apply_preset():
+        nonlocal previous_values
+        if not method.enabled or method.value != "bidirectional":
+            return
+        if previous_values is None:
+            previous_values = tuple(field.value for field in fields)
+        for key, value in K562_CHR1_SPEED_PRESET.items():
+            if key == "speed_bounds":
+                lower.set_value(f"{value[0]:g}")
+                upper.set_value(f"{value[1]:g}")
+            else:
+                settings[key].control.set_value(value)
+
+    method.on_value_change(switch_method)
+    preset = (
+        ui.button("K562 chr1 preset", icon="tune", on_click=apply_preset)
+        .props("flat dense no-caps")
+        .classes("self-end")
+        .mark("mapping-k562-chr1-preset")
+        .bind_visibility_from(method, "value", value="bidirectional")
+        .bind_enabled_from(method, "enabled")
+    )
+    field_hint(preset, "For prepared K562 chr1 timing and RFD at 1 kb. Sets fit parameters only.")
+
+
+def _render_fit_parameter_rows(route, settings, input_forms, input_controls, on_change, setting_controls):
     controls = {}
+    fit_method = setting_controls.get("fit_method")
     specifications = {item.key: item for item in settings if item.key in _FIT_PARAMETER_SETTINGS}
     quantity = route.target
     bound_key = "rate_bounds" if quantity == "initiation_rate" else "speed_bounds"
+    reference = "reference_speed" in specifications
     initial_key = "initial_initiation_rate" if quantity == "initiation_rate" else "initial_fork_speed"
+    if reference:
+        initial_key = "reference_speed"
     floor_key = next((key for key in ("err_threshold", "floor") if key in specifications), None)
     fitted = quantity in {"initiation_rate", "fork_speed"} and bool(specifications)
     rows = ([(quantity, "Initiation-rate amplitude" if not route.unified_kinetics and quantity == "initiation_rate" and "weibull_shape" in {s.key for s in settings} else mapping_target(route.target_key).label, True)] if fitted else [])
@@ -1067,10 +1162,28 @@ def _render_fit_parameter_rows(route, settings, input_forms, input_controls, on_
                 lower = ui.input("Lower bound", value=None if lower_value is None else f"{lower_value:g}", placeholder="Automatic").props("dense inputmode=decimal").classes("dn-field").mark(marker + "-lower")
                 upper = ui.input("Upper bound", value=None if defaults[1] is None else f"{defaults[1]:g}", placeholder="Automatic").props("dense inputmode=decimal").classes("dn-field").mark(marker + "-upper")
                 initial_spec = specifications.get(initial_key) if editable else None
-                initial = ui.number("Initial guess", value=initial_spec.default if initial_spec is not None else None).props('dense placeholder="Automatic"').classes("dn-field").mark(marker + "-initial")
+                initial = ui.number(
+                    "Reference speed" if reference else "Initial guess",
+                    value=initial_spec.default if initial_spec is not None else None,
+                ).props('dense placeholder="Automatic"').classes("dn-field")
+                initial_marker = marker + ("-reference" if reference else "-initial")
+                initial.mark(initial_marker)
                 field_hint(lower, "Minimum fitted value; blank keeps the route default.")
                 field_hint(upper, "Maximum fitted value; blank keeps the route default.")
-                field_hint(initial, "Starting fitted value; blank uses the route's automatic estimate.")
+                field_hint(initial, MAPPING_SETTING_HINTS["reference_speed"] if reference else
+                           "Starting fitted value; blank uses the route's automatic estimate.")
+                if reference and fit_method is not None:
+                    # Placeholders show the open-block defaults while leaving custom
+                    # bounds and the standard fit's automatic estimate intact.
+                    def sync_placeholders():
+                        fixed_mean = fit_method.control.value in {"paired", "bidirectional"}
+                        initial.set_label("Mean speed" if fixed_mean else "Reference speed")
+                        for field, default in ((lower, "0.55"), (upper, "2.35"), (initial, "1.49")):
+                            field.props(f'placeholder="{default if fixed_mean else "Automatic"}"')
+                        field_hint(initial, "Mean speed across covered, unfrozen bins in kb/min."
+                                   if fixed_mean else MAPPING_SETTING_HINTS["reference_speed"])
+
+                    fit_method.control.on_value_change(sync_placeholders)
                 if route.unified_kinetics and "weibull_shape" in {item.key for item in settings}:
                     field_hint(initial, "Starting temporal amplitude; blank uses the automatic estimate.")
                 if is_amplitude:
@@ -1115,13 +1228,15 @@ def _render_fit_parameter_rows(route, settings, input_forms, input_controls, on_
                 elif bounds is None:
                     lower.disable()
                 if initial_spec is not None:
-                    initial.mark(marker + "-initial", f"mapping-setting-{_slug(initial_key)}")
+                    initial.mark(initial_marker, f"mapping-setting-{_slug(initial_key)}")
                     controls[initial_key] = _SettingControl(initial_spec, initial, None, holder=row, automatic=initial_spec.default is None)
                     if on_change is not None:
                         initial.on_value_change(on_change)
                 else:
                     initial.disable()
                     field_hint(initial, "This direct fit does not require an initial guess.")
+            if reference and fit_method is not None:
+                _render_speed_preset(setting_controls, lower, upper, initial)
     return controls
 
 
@@ -1146,6 +1261,15 @@ def _render_route_setting_groups(
         for setting in active
         if setting.location == location
     )
+    if any(setting.key == "bidirectional_fit" for setting in settings):
+        # The two backend flags represent mutually exclusive methods. Keep one
+        # selector in the UI and translate it when building the request.
+        settings = tuple(
+            replace(setting, key="fit_method", label="Fit method", kind="choice",
+                    default="standard", allowed_values=tuple(_SPEED_FIT_METHODS))
+            if setting.key == "bidirectional_fit" else setting
+            for setting in settings if setting.key != "paired_fit"
+        )
     parameter_settings = tuple(setting for setting in settings if setting.key in _FIT_PARAMETER_SETTINGS)
     settings = tuple(setting for setting in settings if setting.key not in _FIT_PARAMETER_SETTINGS)
     if not settings and not parameter_settings and advanced_container is None:
@@ -1227,6 +1351,7 @@ def _render_route_setting_groups(
                 with container:
                     controls.update(_render_fit_parameter_rows(
                         route, parameter_settings + settings, input_forms or {}, input_controls, on_change,
+                        setting_controls=controls,
                     ))
     def bind_inherited(child: _SettingControl, parent: _SettingControl) -> None:
         def follow_parent() -> None:
@@ -1467,6 +1592,10 @@ def _read_setting(live: _SettingControl) -> Any:
     if live.override is not None and not bool(live.override.value):
         raise KeyError(setting.key)
     value = live.control.value
+    if setting.key == "bidirectional_gap_timing" and value in (None, ""):
+        # The optional UI preset is 550 min. Clearing it restores the solver's
+        # default of no gap detection, including in exported Python requests.
+        raise KeyError(setting.key)
     if live.automatic and (value in (None, "") or value == live.automatic_value):
         # Preserve None's backend semantics (automatic bounds, inherited steps,
         # disabled tolerances) without an extra opt-in checkbox.
@@ -3271,6 +3400,7 @@ def render(_navigate: Callable[[str], None]) -> None:
     dataset_page = {"value": 1}
     region_setting_controls: dict[str, _SettingControl] = {}
     retained_region_settings: dict[str, Any] = {}
+    retained_directionality_anchor: tuple[bool, float | None] | None = None
     mapping_setting_controls: dict[str, _SettingControl] = {}
 
     page_intro(
@@ -3828,9 +3958,18 @@ def render(_navigate: Callable[[str], None]) -> None:
                         if end is not None and region_end.value != end:
                             region_end.set_value(end)
 
+                    directionality_fit = False
+
                     @ui.refreshable
                     def render_region_settings() -> None:
+                        nonlocal directionality_fit, retained_directionality_anchor
                         route = selected_route_state["route"]
+                        anchor = region_setting_controls.get("T0")
+                        if directionality_fit and anchor is not None and anchor.override is not None:
+                            retained_directionality_anchor = (bool(anchor.override.value), anchor.control.value)
+                        directionality_fit = (
+                            route.target == "fork_speed" and "fork_directionality" in route.source_keys
+                        )
                         for key in ("resolution", "perQ"):
                             if key in region_setting_controls:
                                 retained_region_settings[key] = region_setting_controls[key].control.value
@@ -3869,6 +4008,17 @@ def render(_navigate: Callable[[str], None]) -> None:
                         for key, value in retained_region_settings.items():
                             if key in region_setting_controls:
                                 region_setting_controls[key].control.set_value(value)
+                        if directionality_fit:
+                            if periodic is not None:
+                                field_hint(periodic.control, "Join the ends and fit the timing offset automatically.")
+                            anchor = region_setting_controls.get("T0")
+                            if anchor is not None and anchor.override is not None:
+                                field_hint(anchor.override, "Fix the starting time. Leave off to fit the offset.")
+                                if retained_directionality_anchor is not None:
+                                    enabled, offset = retained_directionality_anchor
+                                    anchor.control.set_value(offset)
+                                    anchor.override.set_value(enabled)
+                            _sync_contextual_mapping_settings(route, region_setting_controls, selected_forms)
                         sync_whole_region_bounds()
 
                     def scientific_setting_changed() -> None:
@@ -3989,7 +4139,10 @@ def render(_navigate: Callable[[str], None]) -> None:
                             sync_target_shape(route, retain=True)
                             if target_shape_control.value != old_shape:
                                 render_mapping_settings.refresh()
+                        # The directionality solver uses the same controls with a mask.
+                        # Keep the user's iteration limit and bounds when toggling it.
                         speed_mode = bool(active_filter and route.target == 'fork_speed'
+                                          and route.method != "timing_and_directionality_to_spatial_fork_speed"
                                           and any(item.key == 'replication_timing' for item in route.inputs))
                         if speed_mode != filter_speed_mode:
                             filter_speed_mode = speed_mode
@@ -4980,6 +5133,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                             values[key] = _read_setting(live)
                         except KeyError:
                             continue
+                    method = values.pop("fit_method", "standard")
+                    if method in {"paired", "bidirectional"}:
+                        values[f"{method}_fit"] = True
                     return values
 
                 def freeze_scientific_controls() -> list[Any]:

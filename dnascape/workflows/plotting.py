@@ -293,6 +293,7 @@ _OUTPUT_LABELS = {
     "fork_speed": "Fork speed",
     "replication_timing": "Replication timing",
     "replication_timing_fit": "Replication timing fit",
+    "fork_directionality_fit": "Fork directionality fit",
     "fit_history": "MSE",
     "residual": "Residual",
     "replicated_fraction": "Replicated fraction",
@@ -406,6 +407,28 @@ def _fraction_time_limits(
         latest = max(latest, float(np.max(medians)))
     upper = min(float(clock[-1]), 1.5 * latest)
     return (lower, upper) if upper > lower else None
+
+
+def _mapping_distribution(result: Any, key: str, values: Any) -> np.ndarray:
+    """Exclude padding from RT and RFD distributions, while profiles show the exported values."""
+
+    array = np.asarray(values)
+    if not array.size or not getattr(result, "assumptions", {}).get("bidirectional_fit"):
+        return array
+    if key.removeprefix("input:") not in {
+        "replication_timing", "fork_directionality",
+        "replication_timing_fit", "fork_directionality_fit", "residual",
+    }:
+        return array
+    mask = getattr(result, "diagnostics", {}).get("valid_mask")
+    if mask is None and key != "fork_directionality_fit":
+        return array
+    valid = (np.ones(array.size, dtype=bool) if mask is None
+             else np.asarray(mask, dtype=bool).reshape(-1))
+    if key == "fork_directionality_fit":
+        # The backward timing difference needs two neighbouring measured bins.
+        valid = np.r_[False, valid[1:] & valid[:-1]]
+    return np.where(valid.reshape(array.shape), array, np.nan)
 
 
 def mapping_plot_options(
@@ -533,6 +556,8 @@ def mapping_plot_options(
     if output_key not in outputs:
         raise ValueError("The selected mapping output was not returned by DNAscape.")
     values = np.asarray(outputs[output_key])
+    if plot_type in {"Histogram", "Boxplot"}:
+        values = _mapping_distribution(result, output_key, values)
     if values.size == 0 and output_key == "inter_origin_distance":
         return {
             "title": {"text": title.strip() or "Inter-origin distance"},
@@ -782,6 +807,8 @@ def mapping_automatic_y_limits(
         quantity_key = comparison.source_key.removesuffix("_xt")
     else:
         output = np.asarray(getattr(result, "outputs", {}).get(output_key), dtype=float)
+        if plot_type in {"Histogram", "Boxplot"}:
+            output = _mapping_distribution(result, output_key, output)
         output_form = str(getattr(result, "output_forms", {}).get(output_key, ""))
         if output_form == "t":
             time_length = output.size
@@ -849,7 +876,8 @@ def combined_mapping_plot_options(
     if histogram and not plot_kwargs.get("density") and plot_kwargs.get("histogram_x_limits") is None:
         extents = []
         for named in results:
-            values = finite_values(named.result.outputs[resolved_output_key(named.result, output_key)])
+            actual = resolved_output_key(named.result, output_key)
+            values = finite_values(_mapping_distribution(named.result, actual, named.result.outputs[actual]))
             if plot_kwargs.get("log_x"):
                 values = values[values > 0]
             if values.size:
@@ -939,7 +967,7 @@ def combined_mapping_plot_options(
             series = combined_series[index]
             color = series.get("itemStyle", {}).get("color") or series.get("lineStyle", {}).get("color") or _BATCH_COLOURS[index % len(_BATCH_COLOURS)]
             series["dnascapeDataset"] = index
-            values = finite_values(named.result.outputs[actual])
+            values = finite_values(_mapping_distribution(named.result, actual, named.result.outputs[actual]))
             if plot_kwargs.get("log_x"):
                 values = values[values > 0]
             domain = plot_kwargs.get("histogram_x_limits")

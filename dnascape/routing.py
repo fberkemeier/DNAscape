@@ -178,10 +178,20 @@ _ASSUMPTION_DESCRIPTIONS = {
     "rate_bounds": "Optional lower and upper initiation-rate bounds; Weibull fits bound amplitude. Each side can be automatic.",
     "initial_initiation_rate": "Starting initiation rate, or starting amplitude for Weibull fits. None uses the native initializer.",
     "speed_bounds": "Allowed lower and upper bounds for fork-speed fitting.",
+    "reference_speed": "Reference speed in kb/min. Paired and bidirectional fits use this mean over free, covered bins.",
+    "paired_fit": "Jointly fit speed, timing and directionality on a linear chromosome.",
+    "paired_iterations": "Maximum number of joint updates in the paired fit.",
+    "paired_gap_timing": "Exclude bins with this exact timing in minutes and zero directionality from the paired fit.",
+    "bidirectional_fit": "Fit spatial speed against both reverse mappings of the supplied timing and directionality.",
+    "bidirectional_iterations": "Maximum number of speed updates in the bidirectional fit.",
+    "bidirectional_gap_timing": "Exclude only bins with this exact timing and zero directionality.",
+    "bidirectional_weight": "Weight assigned to the directionality error in minutes.",
+    "bidirectional_prior": "Strength of the speed penalty around the requested mean.",
+    "bidirectional_length": "Length in kb controlling the penalty on neighbouring speed differences.",
     "speed_regularization": (
-        "Noise-adaptive smoothness penalty on site speeds in the integrated "
-        "timing fit using supplied fork directionality."
+        "Strength of spatial smoothing and shrinkage towards the reference speed, scaled to the data."
     ),
+    "adaptive_fitting": "Fit large profiles on a coarser grid before refining at full resolution.",
     "initial_fork_speed": "Starting fork-speed value or profile for fork-speed fitting.",
     "space_fit_step": "Spatial x-phase update size; overrides fit_step for x-only initialization or refinement.",
     "space_maxiter": "Number of x-phase iterations; for mixed x,t fits it contributes to the mixed iteration count.",
@@ -257,7 +267,18 @@ _ASSUMPTION_ORDER = (
     "initial_fork_speed",
     "rate_bounds",
     "speed_bounds",
+    "reference_speed",
+    "paired_fit",
+    "paired_iterations",
+    "paired_gap_timing",
+    "bidirectional_fit",
+    "bidirectional_iterations",
+    "bidirectional_gap_timing",
+    "bidirectional_weight",
+    "bidirectional_prior",
+    "bidirectional_length",
     "speed_regularization",
+    "adaptive_fitting",
     "alpha_smooth",
     "alpha_prior",
     "fit_step",
@@ -1531,7 +1552,19 @@ def map_timing_and_directionality_to_fork_speed(source, **kwargs):
             "perQ",
             "target_form",
             "speed_bounds",
+            "reference_speed",
             "speed_regularization",
+            "paired_fit",
+            "paired_iterations",
+            "paired_gap_timing",
+            "bidirectional_fit",
+            "bidirectional_iterations",
+            "bidirectional_gap_timing",
+            "bidirectional_weight",
+            "bidirectional_prior",
+            "bidirectional_length",
+            "maxiter",
+            "adaptive_fitting",
         ),
     )
     speed = map_timing_directionality_fork_speed(
@@ -1539,6 +1572,9 @@ def map_timing_and_directionality_to_fork_speed(source, **kwargs):
         source["fork_directionality"],
         **options,
     )
+    if options.get("paired_fit") or options.get("bidirectional_fit"):
+        # Both methods already return their own per-stretch timing predictions.
+        return speed
     timing = np.asarray(source["replication_timing"], dtype=float).reshape(-1)
     directionality = np.asarray(source["fork_directionality"], dtype=float).reshape(-1)
     perq = bool(options.get("perQ", False))
@@ -1556,12 +1592,18 @@ def map_timing_and_directionality_to_fork_speed(source, **kwargs):
         ),
         dtype=float,
     )
+    fit_info = getattr(speed, "_rmap_info", {})
     if perq or supplied_t0 is None:
-        timing_fit = timing_fit + float(np.mean(timing - timing_fit))
+        anchor = fit_info.get("timing_offset")
+        if anchor is None:
+            anchor = float(np.mean(timing - timing_fit))
+        timing_fit = timing_fit + anchor
     residual = timing_fit - timing
     finite = np.isfinite(residual)
     fit_mse = float(np.mean(np.square(residual[finite]))) if np.any(finite) else None
     info = {
+        **fit_info,
+        "timing_offset": anchor,
         "target_shape": "best",
         "replication_timing_fit": timing_fit,
         "residual": residual,
@@ -2582,6 +2624,21 @@ class DataTypeMapper:
                     "choose a stochastic simulation route or set the stall rate to zero."
                 )
         if kind_matches:
+            # The legacy simulation wrapper is registered before the direct
+            # RFD route. For stationary, unstalled profiles use the same
+            # timing gradient and neighbourhood as Mapping in the app.
+            if (method == "auto" and _canonical_feature(target) == "fork_directionality"
+                    and "initiation_rate" in source_data and not stalling_requested
+                    and assumptions.get("ffiring_nr") is None
+                    and (assumptions.get("fork_speed_std") is None or
+                         (np.isscalar(assumptions["fork_speed_std"]) and
+                          assumptions["fork_speed_std"] == 0.))
+                    and _field_kind(source_data["initiation_rate"]) == "x"
+                    and _field_kind(source_data.get("fork_speed", assumptions.get("fork_speed"))) == "x"):
+                for candidate in kind_matches:
+                    if candidate.method in {"firing_and_speed_to_directionality_deterministic",
+                                             "firing_to_directionality_deterministic"}:
+                        return candidate, candidate.assumptions_with_defaults(assumptions)
             spec = kind_matches[0]
             return spec, spec.assumptions_with_defaults(assumptions)
 
@@ -3522,7 +3579,19 @@ rmap.register(
         "T0",
         "smoothw",
         "speed_bounds",
+        "reference_speed",
         "speed_regularization",
+        "paired_fit",
+        "paired_iterations",
+        "paired_gap_timing",
+        "bidirectional_fit",
+        "bidirectional_iterations",
+        "bidirectional_gap_timing",
+        "bidirectional_weight",
+        "bidirectional_prior",
+        "bidirectional_length",
+        "maxiter",
+        "adaptive_fitting",
         "perQ",
         "target_form",
         "target_shape",
@@ -3531,7 +3600,19 @@ rmap.register(
         "T0": None,
         "target_form": "space",
         "target_shape": "best",
+        "reference_speed": None,
         "speed_regularization": 4.0,
+        "paired_fit": False,
+        "paired_iterations": 150,
+        "paired_gap_timing": None,
+        "bidirectional_fit": False,
+        "bidirectional_iterations": 28,
+        "bidirectional_gap_timing": None,
+        "bidirectional_weight": 280.0,
+        "bidirectional_prior": 62.0,
+        "bidirectional_length": 70.0,
+        "maxiter": 30,
+        "adaptive_fitting": True,
     },
     source_kinds=(
         ("replication_timing", ("x",)),

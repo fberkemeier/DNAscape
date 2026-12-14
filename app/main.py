@@ -70,7 +70,9 @@ def _handler(callback, *args):
     return handle
 
 
-@ui.page("/")
+# Keep the local workspace alive across brief browser suspensions. A page
+# timeout leaves Socket.IO heartbeats and the hosted server's policy unchanged.
+@ui.page("/", reconnect_timeout=None if hosted() else 60.0)
 def index() -> None:
     """Build one isolated, client-local prototype shell."""
 

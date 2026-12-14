@@ -215,8 +215,98 @@ in time, its connection to the timing gradient is
 This identity underlies timing/directionality mappings. Numerical derivatives
 are sensitive to noise and edge treatment. Inferring speed is ill-conditioned
 where timing is nearly flat; bounds and regularisation remain important.
-A periodic derivative uses neighbours across the join rather than a forced
-endpoint value.
+A periodic derivative uses neighbours across the join.
+
+For a spatial speed profile, DNAscape reconstructs timing by integrating
+directionality. On a linear grid of width :math:`\Delta x`, the prediction is
+
+.. math::
+
+   \widehat T_i = T_0 + \sum_{j=1}^{i}\frac{\Delta x\,D_j}{v_{j-1/2}},
+   \qquad v_{j-1/2}=\tfrac12(v_{j-1}+v_j).
+
+The first edge uses :math:`v_1`. The offset :math:`T_0` is fitted unless a
+boundary time is supplied. A periodic grid joins the first and last bins,
+removes the accumulated closure error and fits a free offset.
+
+The spatial fit minimises
+
+.. math::
+
+   \sum_i \rho_\delta(\widehat T_i-T_i)
+   + \lambda_s \sum_{i\sim j}(v_i-v_j)^2
+   + \lambda_p \sum_i \log^2(v_i/v_{\rm ref}).
+
+Here :math:`\rho_\delta` is the Huber loss, quadratic for small errors and
+linear beyond :math:`\delta`. The first penalty limits abrupt changes between
+neighbours. The second favours a reference speed where local evidence is weak.
+DNAscape estimates this speed from integrated directionality and timing,
+checking shorter intervals when the tracks disagree over long distances.
+A user-supplied reference replaces that estimate.
+
+The penalty strengths depend on timing noise and on how often, and by how
+much, timing and integrated directionality change in opposite directions.
+These are heuristics for stabilising the inversion. Compare fits across
+plausible reference speeds and regularisation strengths to identify regions
+where the inferred speed depends strongly on these choices.
+
+The optional **Paired fit** for linear chromosomes estimates timing :math:`X`
+and speed :math:`v` together. For each pair of adjacent covered bins, define
+:math:`D_i^* = (v_{i-1}+v_i)(X_i-X_{i-1})/(2\Delta x)`. With measured
+timing :math:`T` in minutes, directionality :math:`D` and speeds in kb/min,
+the objective is
+
+.. math::
+
+   \sum_i (X_i-T_i)^2 + 185^2 \sum_{i \sim i-1} (D_i^*-D_i)^2
+   + 32^2 \left[
+     \sum_i (v_i-\mu)^2
+     + \left(\frac{70\,\mathrm{kb}}{\Delta x}\right)^2
+       \sum_{i \sim i-1} (v_i-v_{i-1})^2
+   \right].
+
+A logarithmic barrier discourages speeds near the bounds. Its contribution
+per free bin is :math:`-2(0.032)32^2\log[(v_i-v_{\min})(v_{\max}-v_i)]`.
+The mean over free covered bins is constrained to :math:`\mu`. These
+weights are empirical. The coupled Gauss–Newton system is banded, so the
+cost of each iteration grows linearly with the number of bins.
+
+For the final speed, a tridiagonal solve gives the fitted timing. If
+necessary, local slopes are limited in fork travel time to keep RFD
+between −1 and 1. The supplied first RFD of each covered stretch fixes
+its timing anchor. No gradient crosses excluded padding. Reconstructing
+RFD from speed requires the fitted timing, since differentiation of the
+original measurements reintroduces their local fluctuations.
+
+**Bidirectional fit** varies only the speed. For each adjacent pair in a
+covered stretch, let :math:`u_i=(v_{i-1}+v_i)/2` be the speed at the
+boundary. The two predictions use the supplied measurements directly,
+
+.. math::
+
+   \widehat{T}_i-\widehat{T}_{i-1}=\Delta x\,D_i/u_i,\qquad
+   \widehat{D}_i=u_i(T_i-T_{i-1})/\Delta x.
+
+Each stretch has a free offset chosen so its mean timing residual is
+zero. The first bin has no preceding slope and is excluded from the
+RFD error. No difference or integral crosses a gap. The loss is
+
+.. math::
+
+   \sum_i(\widehat{T}_i-T_i)^2
+   + w^2\sum_{i\sim i-1}(\widehat{D}_i-D_i)^2
+   + p^2\left[
+       \sum_{i\ \mathrm{free}}(v_i-\mu)^2
+       +(\ell/\Delta x)^2\sum_{i\sim i-1}(v_i-v_{i-1})^2
+       -0.05\sum_{i\ \mathrm{free}}\log[(v_i-v_{\min})(v_{\max}-v_i)]
+   \right].
+
+The empirical defaults are :math:`w=280` min, :math:`p=62` and
+:math:`\ell=70` kb. A banded Gauss–Newton solve constrains the mean
+of the free speeds across all stretches. The loss uses the full slopes.
+As in the direct timing-to-directionality map, the reported RFD is
+limited to the physical range from −1 to 1. The reported timing MSE
+measures the reconstruction error after fitting the offsets.
 
 .. _concept-events:
 

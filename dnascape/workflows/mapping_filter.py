@@ -18,7 +18,7 @@ class MappingFilterSettings:
 
 def filtered_speed_settings(route, settings):
     """Expose exactly the controls used by the constrained speed solver."""
-    if route.unified_kinetics:
+    if route.unified_kinetics or route.method == "timing_and_directionality_to_spatial_fork_speed":
         return tuple(settings)
     from .mapping_catalog import MappingSetting
 

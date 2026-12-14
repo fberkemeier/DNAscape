@@ -5,7 +5,7 @@ from datetime import datetime
 project = "DNAscape"
 author = "Francisco Berkemeier"
 copyright = f"{datetime.now().year}, {author}"
-release = "0.1.6"
+release = "0.1.7"
 
 extensions = ["sphinx.ext.mathjax", "sphinx_copybutton"]
 exclude_patterns = []

@@ -1,6 +1,27 @@
 Release Notes
 =============
 
+0.1.7
+-----
+
+* Improved spatial fork speed estimates from replication timing and fork
+  directionality. The fit reduces the influence of large timing errors and
+  favours a reference speed where the data provide little information.
+* Added an optional reference speed, adjustable fit iterations and adaptive
+  fitting for this route. Linear fits retain the selected timing anchor
+  when inputs change. Periodic fits estimate the offset automatically.
+* Added **Paired fit** for linear spatial fork speed. It jointly estimates
+  speed, timing and fork directionality with a chosen mean speed, a penalty
+  on abrupt speed changes and optional exclusion of padded bins.
+* Added **Bidirectional fit** to estimate spatial fork speed from both
+  reverse mappings with the measured profiles held fixed. Each covered
+  stretch has its own timing offset. The speed preview and download
+  both retain the mean speed in gaps to preserve chromosome coordinates.
+* Added an optional K562 chromosome 1 preset for prepared 1 kb tracks.
+  Automatic RFD mapping in Python now follows the app's deterministic
+  timing-gradient route for spatial initiation and speed profiles
+  without stalls, speed variation or a limiting firing factor.
+
 0.1.6
 -----
 

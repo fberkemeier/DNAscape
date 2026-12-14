@@ -85,7 +85,7 @@ from app.preview_plotting import (
 from dnascape.workflows.preview import DetailedPreviewData, buffered_preview_limits, retain_curve_overview
 from dnascape.workflows.conversion import filter_positions_artifact, convert_combined_data
 from dnascape.workflows.filtering import FilterSelection
-from dnascape.workflows.profile_grid import spatial_profile_grid, spatial_profile_rows
+from dnascape.workflows.profile_grid import ProfileExtent, profile_extents
 from app.remote_sources import RemoteSourceError, fetch_remote_source
 from app.result_naming import (
     RDATA_FILE_PREFIX,
@@ -236,6 +236,12 @@ class _SelectedData:
 
         return self.conversion_form or self.form
 
+    @property
+    def spatial_length(self) -> int:
+        if len(self.shape) == 2 and (self.form == "xt" or 1 not in self.shape):
+            return self.shape[0]
+        return math.prod(self.shape)
+
 
 @dataclass(slots=True)
 class _DataManagerSource:
@@ -245,11 +251,22 @@ class _DataManagerSource:
     mode: str
     inspection: UploadInspection
     selection: str
-    output_name: str
     track_inspection: TrackInspection | None = None
     remote_metadata: dict[str, Any] = field(default_factory=dict)
-    output_name_customized: bool = False
     configuration: dict[str, Any] = field(default_factory=dict)
+    extents: dict[int, dict[str | None, ProfileExtent]] = field(default_factory=dict)
+
+    async def inspect_grid(self, selection: str) -> None:
+        """Read coordinates in a worker once per distinct spatial length."""
+        details = _selected_data(self.inspection, selection)
+        if details.form not in {"x", "xt"} or selection == _REPLISEQ_TIMING:
+            return
+        length = details.spatial_length
+        if length not in self.extents:
+            summary = await run.io_bound(profile_extents, self.inspection, length)
+            if summary is None:
+                raise RuntimeError("Profile inspection stopped before returning its region.")
+            self.extents[length] = summary
 
 
 @dataclass(slots=True)
@@ -599,11 +616,6 @@ def _apply_track_defaults(
                 bin_size=1_000,
                 track_missing="zero",
                 interpolation="none",
-                smoothing_mode="none",
-                smooth_window=1,
-                value_scaling="none",
-                scale=1.0,
-                rescale_invert=False,
             )
 
 
@@ -627,6 +639,7 @@ def _resolved_feature_bounds(
 
 def _feature_settings_compatible(
     feature: str, settings: Mapping[str, Any], *, missing_key: str = "missing_policy",
+    apply_transform: bool = True,
 ) -> bool:
     """Keep biological names only while the configured value domain fits them."""
 
@@ -636,8 +649,10 @@ def _feature_settings_compatible(
     minimum = -math.inf if domain_min is None else domain_min
     maximum = math.inf if domain_max is None else domain_max
     try:
+        configure = settings.get("apply_configuration", True)
         _enabled, lower, upper = _resolved_feature_bounds(
-            feature, settings.get("threshold_min"), settings.get("threshold_max"),
+            feature, settings.get("threshold_min") if configure else None,
+            settings.get("threshold_max") if configure else None,
         )
         lower = -math.inf if lower is None else float(lower)
         upper = math.inf if upper is None else float(upper)
@@ -645,7 +660,7 @@ def _feature_settings_compatible(
             return True  # Incomplete edits are validated when Convert is clicked.
         if lower < minimum or upper > maximum:
             return False
-        scaling = settings.get("value_scaling", "none")
+        scaling = settings.get("value_scaling", "none") if apply_transform else "none"
         if scaling in {"center", "zscore"}:
             return False  # Centred scores no longer retain the physical zero.
         if scaling == "interval":
@@ -664,7 +679,7 @@ def _feature_settings_compatible(
             lower, upper = (-1.0 if lower < 0 else 0.0), (1.0 if upper > 0 else 0.0)
         if lower < minimum or upper > maximum:
             return False
-        if settings.get(missing_key) == "fill":
+        if configure and settings.get(missing_key) == "fill":
             fill_value = float(settings.get("fill_value", 0.0))
             if math.isfinite(fill_value) and not minimum <= fill_value <= maximum:
                 return False
@@ -1188,7 +1203,7 @@ def render(_navigate: Callable[[str], None]) -> None:
     conversion_running = False
     page_activity = current_page_activity()
     active_cancel: Event | None = None
-    upload_inspection_running = False
+    source_inspections = 0
     result_chart: Any | None = None
     controls: dict[str, Any] = {}
     filter_controls: DataFilterControls | None = None
@@ -1203,7 +1218,6 @@ def render(_navigate: Callable[[str], None]) -> None:
         "source_url": "",
         "feature": "generic",
         "target_format": "tsv",
-        "output_name": _DATA_FILE_STEM,
         "decimal_places": 6,
         "missing_policy": "zero",
         "chromosome_scope": "single",
@@ -1236,9 +1250,11 @@ def render(_navigate: Callable[[str], None]) -> None:
     }
     configuration_defaults = {
         key: value for key, value in settings.items()
-        if key not in {"source_mode", "source_url", "output_name", "show_preview"}
+        if key not in {"source_mode", "source_url", "show_preview"}
     }
     displayed_source_id: str | None = None
+    mode_settings = {mode: configuration_defaults.copy() for mode in active_source_ids}
+    mode_transforms = {mode: (False, False, None, None) for mode in active_source_ids}
     apply_configuration_to_all = {"upload": True, "url": True}
 
     def save_source_configuration() -> None:
@@ -1254,8 +1270,20 @@ def render(_navigate: Callable[[str], None]) -> None:
         nonlocal displayed_source_id
         settings.update(configuration_defaults)
         settings.update(source.configuration)
-        settings["output_name"] = source.output_name
         displayed_source_id = source.source_id
+
+    def transforms_enabled() -> bool:
+        return transform_controls is not None and bool(transform_controls.enabled.value)
+
+    def prepared_feature(configuration: Mapping[str, Any], form: str) -> str:
+        """Derive the output label without overwriting the user's preset or bounds."""
+        feature = str(configuration["feature"])
+        if form in _POLISHABLE_FORMS and not _feature_settings_compatible(
+            feature, configuration, apply_transform=transforms_enabled(),
+            missing_key="track_missing" if form == "track" else "missing_policy",
+        ):
+            return "generic"
+        return feature
 
     def configuration_for(source: _DataManagerSource) -> dict[str, Any]:
         displayed = next(
@@ -1341,11 +1369,17 @@ def render(_navigate: Callable[[str], None]) -> None:
             )
             ui.label(f"Format: {format_label}").classes("dn-mapping-detected-summary")
             if source.track_inspection is not None and details.form == "track":
-                region = source.track_inspection.regions[0]
+                configuration = configuration_for(source)
                 try:
-                    bin_size = int(configuration_for(source)["bin_size"])
-                    estimated_bins = max(1, (region.end - region.start + bin_size - 1) // bin_size)
-                    bin_text = f"{estimated_bins:,}" if bin_size > 0 else "—"
+                    bin_size = int(configuration["bin_size"])
+                    if configuration["chromosome_scope"] == "all":
+                        estimated_bins = sum(
+                            math.ceil(region.end / bin_size) for region in source.track_inspection.regions
+                        )
+                    else:
+                        width = int(configuration["end"]) - int(configuration["start"])
+                        estimated_bins = math.ceil(width / bin_size)
+                    bin_text = f"{estimated_bins:,}" if bin_size > 0 and estimated_bins > 0 else "—"
                 except (TypeError, ValueError, OverflowError, ZeroDivisionError):
                     bin_text = "—"
                 ui.label(f"Estimated bins: {bin_text}").classes("dn-mapping-detected-summary")
@@ -1398,7 +1432,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                 convert_button.disable()
             return
         if (
-            upload_inspection_running
+            source_inspections
             or (filter_controls is not None and filter_controls.loading)
             or remote_inspections
             or unresolved_link_rows()
@@ -1460,14 +1494,15 @@ def render(_navigate: Callable[[str], None]) -> None:
                     source_controls.clear()
 
                     async def refresh_active_source_views() -> None:
+                        nonlocal displayed_source_id
                         if workspace.is_deleted:
                             return
                         current = active_source()
-                        if current is not None and current.source_id != displayed_source_id:
-                            save_source_configuration()
+                        save_source_configuration()
+                        if current is None:
+                            displayed_source_id = None
+                        elif current.source_id != displayed_source_id:
                             load_source_configuration(current)
-                        else:
-                            save_source_configuration()
                         await render_source_details.refresh()
                         if workspace.is_deleted:
                             return
@@ -1554,46 +1589,29 @@ def render(_navigate: Callable[[str], None]) -> None:
                             candidate_selection = _default_selection(candidate)
                             if candidate.source_layout == "geo_repliseq" and settings["feature"] == "replication_timing":
                                 candidate_selection = _REPLISEQ_TIMING
-                            _selected_data(candidate, candidate_selection)
+                            if existing is not None and existing.selection in _selection_options(candidate):
+                                candidate_selection = existing.selection
+                            adopted = _DataManagerSource(
+                                source_id=source_id, mode=mode, inspection=candidate,
+                                selection=candidate_selection, track_inspection=candidate_track,
+                                remote_metadata=dict(metadata or {}),
+                            )
+                            await adopted.inspect_grid(candidate_selection)
+                            if workspace.is_deleted:
+                                return False
                         except (OSError, RuntimeError, TypeError, ValueError) as exc:
                             if not workspace.is_deleted:
                                 notify(str(exc), type="negative")
                                 set_convert_enabled()
                             return False
 
-                        if (
-                            existing is not None
-                            and existing.selection in _selection_options(candidate)
-                        ):
-                            candidate_selection = existing.selection
                         save_source_configuration()
-                        source_configuration = dict(existing.configuration) if existing is not None else {
-                            key: settings[key] for key in configuration_defaults
-                        }
-                        if existing is None and retained_sources and not apply_configuration_to_all[mode]:
-                            source_configuration["apply_configuration"] = True
-                        automatic_name = _automatic_output_name(
-                            candidate.name,
-                            str(source_configuration["feature"]),
-                        )
-                        adopted = _DataManagerSource(
-                            source_id=source_id,
-                            mode=mode,
-                            inspection=candidate,
-                            selection=candidate_selection,
-                            output_name=(
-                                existing.output_name
-                                if existing is not None
-                                and existing.output_name_customized
-                                else automatic_name
-                            ),
-                            track_inspection=candidate_track,
-                            remote_metadata=dict(metadata or {}),
-                            output_name_customized=bool(
-                                existing is not None and existing.output_name_customized
-                            ),
-                            configuration=source_configuration,
-                        )
+                        if existing is not None:
+                            adopted.configuration = existing.configuration.copy()
+                        elif sources_for_mode(mode) and not apply_configuration_to_all[mode]:
+                            adopted.configuration = configuration_defaults.copy()
+                        else:
+                            adopted.configuration = {key: settings[key] for key in configuration_defaults}
                         if existing_index is None:
                             retained_sources.append(adopted)
                         else:
@@ -1622,13 +1640,13 @@ def render(_navigate: Callable[[str], None]) -> None:
                         return True
 
                     async def uploaded(event: Any) -> bool:
-                        nonlocal upload_inspection_running
+                        nonlocal source_inspections
                         if workspace.is_deleted:
                             return False
                         if conversion_running:
                             notify("A conversion is already running.", type="warning")
                             return False
-                        upload_inspection_running = True
+                        source_inspections += 1
                         convert_button.disable()
                         try:
                             candidate = await inspect_upload_event(
@@ -1645,7 +1663,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 notify(str(exc), type="negative")
                             return False
                         finally:
-                            upload_inspection_running = False
+                            source_inspections -= 1
                             set_convert_enabled()
 
                     async def cleared(event: Any) -> None:
@@ -1687,8 +1705,12 @@ def render(_navigate: Callable[[str], None]) -> None:
                         ui.tab("url", label="Link", icon="link")
 
                     async def source_mode_changed(event: Any) -> None:
+                        nonlocal displayed_source_id
                         requested_mode = str(event.value)
-                        if conversion_running or upload_inspection_running or remote_inspections:
+                        previous = source_mode()
+                        if requested_mode == previous or requested_mode not in active_source_ids:
+                            return
+                        if conversion_running or source_inspections or remote_inspections:
                             source_tabs.set_value(source_mode())
                             notify(
                                 "Wait for the current source operation to finish before changing "
@@ -1696,12 +1718,24 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 type="warning",
                             )
                             return
-                        if requested_mode not in active_source_ids:
-                            return
+                        # Empty tabs have their own drafts. Detach the old source
+                        # first so that Link edits cannot overwrite Upload.
+                        save_source_configuration()
+                        displayed_source_id = None
+                        mode_settings[previous] = {key: settings[key] for key in configuration_defaults}
+                        settings.update(mode_settings[requested_mode])
                         settings["source_mode"] = requested_mode
-                        current = active_source()
-                        if current is not None:
-                            settings["output_name"] = current.output_name
+                        if transform_controls is not None:
+                            transforms = transform_controls
+                            mode_transforms[previous] = (
+                                transforms.enabled.value, transforms.combine.value,
+                                transforms.combined_formula, transforms.formulas.pop(None, None),
+                            )
+                            enabled, combine, transforms.combined_formula, draft = mode_transforms[requested_mode]
+                            if draft is not None:
+                                transforms.formulas[None] = draft
+                            transforms.combine.set_value(combine)
+                            transforms.enabled.set_value(enabled)
                         await refresh_active_source_views()
 
                     source_tabs.on_value_change(source_mode_changed)
@@ -2052,7 +2086,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                             ) -> None:
                                 if (
                                     conversion_running
-                                    or upload_inspection_running
+                                    or source_inspections
                                     or remote_inspections
                                 ):
                                     notify(
@@ -2075,25 +2109,12 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     settings["aggregation"] = aggregation
                                 if track_missing is not None:
                                     settings["track_missing"] = track_missing
-                                feature_control = controls.get("feature")
-                                if feature_control is not None:
-                                    feature_control.value = feature
-                                    feature_control.update()
-                                for source in retained_sources:
-                                    if not source.output_name_customized:
-                                        source.output_name = _automatic_output_name(
-                                            source.inspection.name,
-                                            feature,
-                                        )
                                 first_input = source_controls.get(
                                     f"remote-link-input-{first.row_id}"
                                 )
                                 if first_input is not None:
                                     first_input.value = url
                                     first_input.update()
-                                current = active_source("url")
-                                if current is not None:
-                                    settings["output_name"] = current.output_name
                                 await refresh_active_source_views()
 
                             async def use_encode_example() -> None:
@@ -2222,16 +2243,29 @@ def render(_navigate: Callable[[str], None]) -> None:
                             ] = current_source.source_id
 
                             async def profile_changed() -> None:
+                                nonlocal source_inspections
                                 if profile_select.value is None:
                                     return
-                                current_source.selection = str(profile_select.value)
+                                selection = str(profile_select.value)
+                                if selection == current_source.selection:
+                                    return
+                                source_inspections += 1
+                                set_convert_enabled()
+                                try:
+                                    await current_source.inspect_grid(selection)
+                                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                                    if not profile_select.is_deleted and profile_select.value == selection:
+                                        profile_select.set_value(current_source.selection)
+                                        notify(str(exc), type="negative")
+                                    return
+                                finally:
+                                    source_inspections -= 1
+                                    set_convert_enabled()
+                                if profile_select.is_deleted or profile_select.value != selection or conversion_running:
+                                    return
+                                current_source.selection = selection
                                 if current_source.selection == _REPLISEQ_TIMING:
                                     _apply_feature_defaults(settings, "replication_timing")
-                                    if not current_source.output_name_customized:
-                                        current_source.output_name = _automatic_output_name(
-                                            current_source.inspection.name, "replication_timing",
-                                        )
-                                    settings["output_name"] = current_source.output_name
                                 await refresh_active_source_views()
 
                             profile_select.on_value_change(profile_changed)
@@ -2247,6 +2281,19 @@ def render(_navigate: Callable[[str], None]) -> None:
                 value_transform_controls = ui.element("div").classes("w-full")
 
                 with expansion("Configure", icon="tune", expanded=True):
+
+                    def displayed_feature() -> str:
+                        current = active_source()
+                        return prepared_feature(settings, selected_data(current).form) if current else str(settings["feature"])
+
+                    def sync_prepared_feature() -> None:
+                        feature = displayed_feature()
+                        if controls["feature"].value != feature:
+                            controls["feature"].set_value(feature)
+                            if "value_scaling" in controls:
+                                controls["value_scaling"].set_options(
+                                    _value_scaling_options(feature), value=settings["value_scaling"],
+                                )
 
                     @ui.refreshable
                     def render_conversion_settings() -> None:
@@ -2315,57 +2362,17 @@ def render(_navigate: Callable[[str], None]) -> None:
                                         settings["profile_region_custom"] = True
                                     else:
                                         settings["profile_bin_custom"] = True
-                            if name in {"bin_size", "chromosome"}:
+                            if name in {"start", "end", "bin_size"} and "chromosome_scope" in controls:
                                 refresh_source_metadata()
                             if name in {
-                                "threshold_min", "threshold_max", "value_scaling", "scale",
+                                "apply_configuration", "threshold_min", "threshold_max", "value_scaling", "scale",
                                 "rescale_min", "rescale_max", "fill_value", "track_missing", "missing_policy",
                             }:
                                 sync_prepared_feature()
 
-                        def update_source_names() -> None:
-                            for source in (
-                                sources_for_mode() if apply_configuration_to_all[source_mode()] else [active_source()]
-                            ):
-                                if source is None:
-                                    continue
-                                if not source.output_name_customized:
-                                    source.output_name = _automatic_output_name(
-                                        source.inspection.name, str(settings["feature"]),
-                                    )
-                            current = active_source()
-                            if current is not None:
-                                settings["output_name"] = current.output_name
-
-                        def sync_prepared_feature() -> None:
-                            feature = str(settings["feature"])
-                            if _feature_settings_compatible(
-                                feature, settings,
-                                missing_key="track_missing" if "track_missing" in controls else "missing_policy",
-                            ):
-                                return
-                            # Preserve implicit preset bounds and every edited
-                            # setting; changing the label must not reapply defaults.
-                            enabled, lower, upper = _resolved_feature_bounds(
-                                feature, settings["threshold_min"], settings["threshold_max"],
-                            )
-                            settings.update(
-                                feature="generic", threshold_enabled=enabled,
-                                threshold_min=lower, threshold_max=upper,
-                            )
-                            controls["feature"].set_value("generic")
-                            for key in ("threshold_min", "threshold_max"):
-                                if key in controls:
-                                    controls[key].set_value(settings[key])
-                            if "value_scaling" in controls:
-                                controls["value_scaling"].set_options(
-                                    _value_scaling_options("generic"), value=settings["value_scaling"],
-                                )
-                            update_source_names()
-
                         def feature_changed() -> None:
                             feature = str(controls["feature"].value or "generic")
-                            if feature == settings["feature"]:
+                            if feature == displayed_feature():
                                 return
                             current = active_source()
                             _apply_feature_defaults(
@@ -2374,7 +2381,6 @@ def render(_navigate: Callable[[str], None]) -> None:
                                 current.track_inspection.backend
                                 if current and current.track_inspection else None,
                             )
-                            update_source_names()
                             render_conversion_settings.refresh()
 
                         with (
@@ -2385,7 +2391,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                             controls["feature"] = (
                                 ui.select(
                                     _FEATURES,
-                                    value=settings["feature"],
+                                    value=displayed_feature(),
                                     label="Prepare as",
                                 )
                                 .props("dense options-dense")
@@ -2562,7 +2568,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     .classes("dn-data-manager-polishing-column")
                                     .mark("data-manager-scaling-column")
                                 ):
-                                    scaling_options = _value_scaling_options(str(settings["feature"]))
+                                    scaling_options = _value_scaling_options(displayed_feature())
                                     if settings["value_scaling"] not in scaling_options:
                                         settings["value_scaling"] = "none"
                                     controls["value_scaling"] = (
@@ -2648,10 +2654,6 @@ def render(_navigate: Callable[[str], None]) -> None:
                                     controls["smooth_window"].value = 3
                                     controls["smooth_window"].update()
                                     store_control("smooth_window")
-                                elif not enabled:
-                                    controls["smooth_window"].value = 1
-                                    controls["smooth_window"].update()
-                                    store_control("smooth_window")
                                 controls["smooth_window"].set_visibility(enabled)
                                 controls["smooth_sigma"].set_visibility(
                                     controls["smoothing_mode"].value == "gaussian"
@@ -2721,33 +2723,18 @@ def render(_navigate: Callable[[str], None]) -> None:
                             or current_source.track_inspection is None
                         ):
                             if details.form in {"x", "xt"} and current_source.selection != _REPLISEQ_TIMING:
-                                length = (details.shape[0] if len(details.shape) == 2 and (details.form == "xt" or 1 not in details.shape)
-                                          else int(np.prod(details.shape)))
-                                _rows, chromosomes = spatial_profile_rows(current_source.inspection)
-                                if chromosomes and settings["chromosome"] not in chromosomes:
-                                    settings["chromosome"] = chromosomes[0]
-                                positions, intervals, supplied = spatial_profile_grid(
-                                    current_source.inspection, length,
-                                    source_bin_size=settings["source_bin_size"],
-                                    chromosome=settings["chromosome"] if chromosomes else None,
-                                )
-                                native_bin_size = max(1, int(round(np.median(intervals[:, 1] - intervals[:, 0]) * 1000)))
-                                coordinate_names = {str(name).lower().replace(" ", "_") for name in current_source.inspection.columns}
-                                intrinsic_resolution = supplied and (
-                                    len(positions) > 1
-                                    or any({start, end} <= coordinate_names for start, end in (
-                                        ("start", "end"), ("start_bp", "end_bp"), ("start_kb", "end_kb"),
-                                    ))
-                                )
-                                if intrinsic_resolution:
+                                chromosomes = current_source.extents[details.spatial_length]
+                                if settings["chromosome"] not in chromosomes:
+                                    settings["chromosome"] = next(iter(chromosomes))
+                                extent = chromosomes[settings["chromosome"]]
+                                full_start, full_end, native_bin_size = extent.bounds(settings["source_bin_size"])
+                                if extent.resolution is not None:
                                     settings["source_bin_size"] = native_bin_size
-                                full_start = int(round(intervals[0, 0] * 1000))
-                                full_end = int(round(intervals[-1, 1] * 1000))
-                                grid_key = (current_source.source_id, current_source.selection, settings["chromosome"] if chromosomes else None)
+                                grid_key = (current_source.source_id, details.spatial_length, settings["chromosome"])
                                 if settings["_profile_grid_key"] != grid_key:
                                     previous = settings["_profile_grid_key"]
                                     if previous is not None and previous[0] == current_source.source_id:
-                                        settings.update(profile_region_custom=False, profile_bin_custom=False)
+                                        settings["profile_region_custom"] = False
                                     settings["_profile_grid_key"] = grid_key
                                 if not settings["profile_region_custom"]:
                                     settings.update(start=full_start, end=full_end)
@@ -2769,7 +2756,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                                         ui.number("Source resolution (bp)", value=settings["source_bin_size"], min=1, step=1)
                                         .props("dense").classes("dn-field").mark("data-manager-source-bin-size")
                                     )
-                                    controls["source_bin_size"].set_enabled(not intrinsic_resolution)
+                                    controls["source_bin_size"].set_enabled(extent.resolution is None)
                                     controls["bin_size"] = (
                                         ui.number("Bin size (bp)", value=settings["bin_size"], min=1, step=1)
                                         .props("dense").classes("dn-field").mark("data-manager-bin-size")
@@ -2792,18 +2779,26 @@ def render(_navigate: Callable[[str], None]) -> None:
                                                 .tooltip("Use the full source region")
                                             )
 
-                                def source_grid_changed(name: str) -> None:
-                                    value = controls[name].value
-                                    if value is None or (name != "chromosome" and value < (1 if name == "source_bin_size" else 0)):
+                                def resolution_changed() -> None:
+                                    nonlocal full_start, full_end
+                                    value = controls["source_bin_size"].value
+                                    if value is None or value < 1:
                                         return
-                                    store_control(name)
-                                    settings["_profile_grid_key"] = None
-                                    settings.update(profile_region_custom=False, profile_bin_custom=False)
+                                    store_control("source_bin_size")
+                                    full_start, full_end, step = extent.bounds(value)
+                                    if not settings["profile_region_custom"]:
+                                        reset_profile_region()
+                                    if not settings["profile_bin_custom"]:
+                                        controls["bin_size"].set_value(step)
+                                        settings.update(bin_size=step, profile_bin_custom=False)
+
+                                def chromosome_changed() -> None:
+                                    store_control("chromosome")
                                     render_conversion_settings.refresh()
 
-                                for name in ("source_bin_size", "chromosome"):
-                                    if name in controls:
-                                        controls[name].on_value_change(lambda _event, name=name: source_grid_changed(name))
+                                controls["source_bin_size"].on_value_change(resolution_changed)
+                                if "chromosome" in controls:
+                                    controls["chromosome"].on_value_change(chromosome_changed)
                                 for name in ("start", "end", "bin_size"):
                                     controls[name].on_value_change(lambda _event, name=name: store_control(name))
                             ui.label("Values").classes(
@@ -2972,6 +2967,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                         def scope_changed() -> None:
                             scope = str(controls["chromosome_scope"].value or "single")
                             settings["chromosome_scope"] = scope
+                            refresh_source_metadata()
                             single_region_fields.set_visibility(scope == "single")
                             all_scope_note.set_visibility(scope == "all")
 
@@ -3012,6 +3008,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                     lambda: [(source.source_id, source.inspection.name) for source in sources_for_mode()],
                     value_controls=value_transform_controls,
                 )
+                transform_controls.enabled.on_value_change(sync_prepared_feature)
                 filter_controls = DataFilterControls(
                     set_convert_enabled, allow_export=True, allow_complement=True,
                     profile_units="bp", align_modulation_from_start=True,
@@ -3691,6 +3688,7 @@ def render(_navigate: Callable[[str], None]) -> None:
         apply_configuration = bool(configuration["apply_configuration"])
         current = source.inspection if source is not None else placeholder_upload()
         details = selected_data(source) if source is not None else _SelectedData("x", ())
+        feature = prepared_feature(configuration, details.form)
         selection = source.selection if source is not None else ""
         target_format = "tsv"
         decimal_places = _integer(
@@ -3700,23 +3698,20 @@ def render(_navigate: Callable[[str], None]) -> None:
         ) if apply_configuration else None
         missing_policy = str(configuration["missing_policy"]) if apply_configuration else "ignore"
         track_missing = str(configuration["track_missing"]) if apply_configuration else "nan"
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"scaling_mode": "none"}
         if details.form in {"x", "xt"} and selection != _REPLISEQ_TIMING and apply_configuration:
-            chromosome = configuration["chromosome"] if any(str(name).lower() in {"chr", "chrom", "chromosome"} for name in current.columns) else None
-            _rows, chromosomes = spatial_profile_rows(current) if source is not None else (None, ())
-            if chromosomes and chromosome not in chromosomes:
-                chromosome = chromosomes[0]
-            if source is not None and (not configuration["profile_region_custom"] or not configuration["profile_bin_custom"]):
-                length = (details.shape[0] if len(details.shape) == 2 and (details.form == "xt" or 1 not in details.shape)
-                          else int(np.prod(details.shape)))
-                _positions, intervals, _supplied = spatial_profile_grid(
-                    current, length, source_bin_size=configuration["source_bin_size"], chromosome=chromosome,
-                )
+            chromosome = None
+            if source is not None:
+                extents = source.extents[details.spatial_length]
+                chromosome = configuration["chromosome"]
+                if chromosome not in extents:
+                    chromosome = next(iter(extents))
+                start, end, step = extents[chromosome].bounds(configuration["source_bin_size"])
+                controls["source_bin_size"].value = step
                 if not configuration["profile_region_custom"]:
-                    controls["start"].value = int(round(intervals[0, 0] * 1000))
-                    controls["end"].value = int(round(intervals[-1, 1] * 1000))
+                    controls["start"].value, controls["end"].value = start, end
                 if not configuration["profile_bin_custom"]:
-                    controls["bin_size"].value = max(1, int(round(np.median(intervals[:, 1] - intervals[:, 0]) * 1000)))
+                    controls["bin_size"].value = step
             kwargs.update(
                 profile_binning=True,
                 source_bin_size=_integer(controls["source_bin_size"], "Source resolution", minimum=1),
@@ -3801,9 +3796,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                 threshold_min=threshold_min,
                 threshold_max=threshold_max,
             )
-        # Smoothing, scaling and inversion belong to Data transforms, not
-        # Configure. Keep them active when configuration processing is bypassed.
-        if details.form in _POLISHABLE_FORMS:
+        # The entire Data transforms section shares one switch. Ignore even
+        # incomplete fields while it is off, including in Developer mode.
+        if details.form in _POLISHABLE_FORMS and transforms_enabled():
             value_scaling = str(controls["value_scaling"].value)
             kwargs.update(
                 smooth_window=_integer(
@@ -3858,16 +3853,16 @@ def render(_navigate: Callable[[str], None]) -> None:
             value_name=_selected_value_name(
                 source,
                 details,
-                str(configuration["feature"]),
-            ) if source is not None else _FEATURE_VALUE_NAMES[str(configuration["feature"])],
+                feature,
+            ) if source is not None else _FEATURE_VALUE_NAMES[feature],
             genome_build=None,
             units="min" if selection == _REPLISEQ_TIMING else None,
             source_url=(str(source.remote_metadata.get("final_url") or "") or None
                         if source is not None else configuration.get("source_url") or None),
-            biological_role=str(configuration["feature"]),
+            biological_role=feature,
             semantic_note=("Timing from sixteen equally spaced S-phase fractions. "
                            "Default T50 is the midpoint of a cumulative sigmoid fit."
-                           if selection == _REPLISEQ_TIMING else _FEATURE_HINTS[str(configuration["feature"])]),
+                           if selection == _REPLISEQ_TIMING else _FEATURE_HINTS[feature]),
             **kwargs,
         )
 
@@ -3894,14 +3889,8 @@ def render(_navigate: Callable[[str], None]) -> None:
             )
 
         requested_output_names: list[str] = []
-        for index, source in enumerate(candidates, start=1):
-            base = (
-                str(source.output_name).strip()
-                or _automatic_output_name(
-                    source.inspection.name,
-                    str(configuration_for(source)["feature"]),
-                )
-            )
+        for index, (source, form) in enumerate(zip(candidates, forms, strict=True), start=1):
+            base = _automatic_output_name(source.inspection.name, prepared_feature(configuration_for(source), form))
             if source.selection == _REPLISEQ_TIMING:
                 base += "_" + str(configuration_for(source)["chromosome"])
             requested_output_names.append(base or f"{_DATA_FILE_STEM}_{index}")
@@ -3927,7 +3916,7 @@ def render(_navigate: Callable[[str], None]) -> None:
     async def download_data_manager_code() -> None:
         from app.code_export import CodeInputs, CodeSnapshot, build_python, filter_code_settings, statistics_code_settings
 
-        if conversion_running or upload_inspection_running or remote_inspections or filter_controls.loading:
+        if conversion_running or source_inspections or remote_inspections or filter_controls.loading:
             notify("Wait for the data operation to finish before exporting code.", type="warning")
             return
         try:
@@ -3985,7 +3974,7 @@ def render(_navigate: Callable[[str], None]) -> None:
                 conversion_status.text = "Stopping conversion..."
                 convert_button.disable()
             return
-        if upload_inspection_running or remote_inspections or (filter_controls is not None and filter_controls.loading):
+        if source_inspections or remote_inspections or (filter_controls is not None and filter_controls.loading):
             notify(
                 "Wait for the sources to finish loading before converting.",
                 type="warning",
@@ -4039,6 +4028,9 @@ def render(_navigate: Callable[[str], None]) -> None:
                     )
                 )
                 while not worker.done():
+                    if workspace.is_deleted:
+                        cancel_event.set()
+                        break
                     if cancel_event.is_set():
                         conversion_status.text = "Stopping conversion..."
                     else:
@@ -4050,14 +4042,18 @@ def render(_navigate: Callable[[str], None]) -> None:
                         conversion_status.text = (
                             f"{item_number}/{total} - {source.inspection.name} - {message}"
                         )
-                    await asyncio.sleep(0.04)
+                    # Bound progress traffic while the browser tab is asleep,
+                    # but wake immediately when the conversion finishes.
+                    await asyncio.wait((worker,), timeout=0.2)
                 try:
                     result = await worker
+                    check_cancelled()
                     if result is None:
                         raise RuntimeError(
                             "Conversion stopped before returning data."
                         )
                 except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                    check_cancelled()
                     failures.append((source.inspection.name, str(exc)))
                     continue
                 completed.append(result)
@@ -4139,19 +4135,22 @@ def render(_navigate: Callable[[str], None]) -> None:
                 )
             completed_successfully = bool(completed) and not failures
         except CancelledError:
-            conversion_progress.visible = False
-            conversion_status.text = "Conversion stopped"
+            if not workspace.is_deleted:
+                conversion_progress.visible = False
+                conversion_status.text = "Conversion stopped"
         except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            conversion_progress.visible = False
-            conversion_status.text = "Conversion could not be completed"
-            notify(str(exc), type="negative")
+            if not workspace.is_deleted:
+                conversion_progress.visible = False
+                conversion_status.text = "Conversion could not be completed"
+                notify(str(exc), type="negative")
         finally:
             conversion_running = False
             active_cancel = None
-            convert_button.set_text("Convert")
-            convert_button.set_icon(workflow_action_icon("data"))
-            lock_request_controls(False)
-            set_convert_enabled()
+            if not workspace.is_deleted:
+                convert_button.set_text("Convert")
+                convert_button.set_icon(workflow_action_icon("data"))
+                lock_request_controls(False)
+                set_convert_enabled()
             page_activity.finish("data-management", page_run, success=completed_successfully)
 
     convert_button.on_click(convert)
@@ -4169,7 +4168,7 @@ def render(_navigate: Callable[[str], None]) -> None:
     )
 
     async def receive_raw_files(files) -> None:
-        if conversion_running or upload_inspection_running or remote_inspections:
+        if conversion_running or source_inspections or remote_inspections:
             raise ValueError("Wait for the current source operation to finish before adding data.")
         source_tabs.set_value("upload")
         for _ in range(4):
